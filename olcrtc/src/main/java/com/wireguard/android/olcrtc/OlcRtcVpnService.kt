@@ -685,6 +685,13 @@ class OlcRtcVpnService : VpnService() {
     private var statsPollingActive = false
     private var statsPollThread: Thread? = null
 
+    /**
+     * Monotonically increasing session counter for e2e probe cancellation.
+     * Incremented in [stopVpn] to invalidate any in-flight probe attempts.
+     */
+    @Volatile
+    private var probeSessionId: Long = 0
+
     // ── SOCKS5 REP code descriptions ──
     private val SOCKS5_REP_CODES = mapOf(
         0x00 to "Success",
@@ -710,6 +717,9 @@ class OlcRtcVpnService : VpnService() {
      */
     private fun startE2eProbe(config: OlcRtcConfig) {
         val socksPort = config.socksPort
+        val mySession = ++probeSessionId
+        android.util.Log.d("OlcRTC-Probe", "e2e probe started, sessionId=$mySession")
+
         Thread {
             val maxAttempts = 3
             val retryDelayMs = 3_000L
@@ -720,6 +730,13 @@ class OlcRtcVpnService : VpnService() {
             logTun2socksStats("pre-probe")
 
             for (attempt in 1..maxAttempts) {
+                // Check for cancellation before each attempt
+                if (mySession != probeSessionId) {
+                    android.util.Log.d("OlcRTC-Probe",
+                        "probe cancelled due to stop (sessionId changed, attempt $attempt/$maxAttempts)")
+                    return@Thread
+                }
+
                 try {
                     val elapsed = System.currentTimeMillis() - startTimeMs
                     if (elapsed >= totalTimeoutMs) {
@@ -733,6 +750,13 @@ class OlcRtcVpnService : VpnService() {
 
                     val socksSuccess = performSocks5Probe(socksPort)
                     if (socksSuccess) {
+                        // Check cancellation between SOCKS5 and HTTP probe
+                        if (mySession != probeSessionId) {
+                            android.util.Log.d("OlcRTC-Probe",
+                                "probe cancelled after SOCKS5 success (sessionId changed)")
+                            return@Thread
+                        }
+
                         android.util.Log.d("OlcRTC-Probe",
                             "e2e SOCKS5 probe attempt $attempt SUCCESS")
 
@@ -744,6 +768,13 @@ class OlcRtcVpnService : VpnService() {
 
                             android.util.Log.d("OlcRTC-Probe",
                                 "e2e HTTP-through-VPN probe SUCCESS — full data path confirmed")
+
+                            // Check cancellation before sending success
+                            if (mySession != probeSessionId) {
+                                android.util.Log.d("OlcRTC-Probe",
+                                    "probe success ignored: stale session")
+                                return@Thread
+                            }
                             sendStatus(MSG_PROBE_SUCCESS)
                             return@Thread
                         } else {
@@ -767,7 +798,13 @@ class OlcRtcVpnService : VpnService() {
                 }
             }
 
-            // All attempts failed
+            // All attempts failed — check cancellation before reporting failure
+            if (mySession != probeSessionId) {
+                android.util.Log.d("OlcRTC-Probe",
+                    "probe failure ignored: stale session")
+                return@Thread
+            }
+
             logTun2socksStats("post-probe-failed")
             android.util.Log.e("OlcRTC-Probe",
                 "e2e probe FAILED after $maxAttempts attempts (${System.currentTimeMillis() - startTimeMs}ms)")
@@ -1122,6 +1159,10 @@ class OlcRtcVpnService : VpnService() {
 
         val runnable = Runnable {
             try {
+                // 0. Invalidate in-flight e2e probe (Phase 2)
+                probeSessionId++
+                android.util.Log.d("OlcRtcVpnService", "probeSessionId invalidated, now=${probeSessionId}")
+
                 // 1. Stop stats polling (Task 7)
                 stopStatsPolling()
 

@@ -107,6 +107,10 @@ object OlcRtcManager {
         android.util.Log.d("OlcRtcManager", "connectInternal begin: ${cfg.name}")
         _connectionState.value = OlcRtcConnectionState.CONNECTING
         _currentTunnelName.value = cfg.name
+
+        // Track whether the e2e probe failed (Phase 3: keep tunnel alive for diagnostics)
+        var probeFailed = false
+
         try {
             // Let host app stop WireGuard tunnels before we claim the TUN
             onBeforeConnect?.invoke()
@@ -129,13 +133,25 @@ object OlcRtcManager {
                         _connectionState.value = OlcRtcConnectionState.VERIFYING_REMOTE
                         android.util.Log.d("OlcRtcManager", "VERIFYING_REMOTE: e2e probe in progress")
                     }
+                    VpnStatusEvent.PROBE_FAILURE -> {
+                        probeFailed = true
+                        android.util.Log.w("OlcRtcManager", "Remote stream probe failed, keeping LOCAL_READY for diagnostics")
+                        _connectionState.value = OlcRtcConnectionState.LOCAL_READY
+                        _errorReason.value = "Remote stream failed, local tunnel ready"
+                    }
                     else -> { /* no state change for other events */ }
                 }
             }
-            // startAndWait succeeded → e2e probe passed, full data path confirmed
-            _errorReason.value = null
-            _connectionState.value = OlcRtcConnectionState.CONNECTED
-            startWatchdog(appContext)
+
+            if (probeFailed) {
+                // Probe failed but tunnel is still alive — stay in LOCAL_READY for diagnostics
+                android.util.Log.d("OlcRtcManager", "startAndWait returned after probe failure, keeping tunnel alive")
+            } else {
+                // Full data path confirmed
+                _errorReason.value = null
+                _connectionState.value = OlcRtcConnectionState.CONNECTED
+                startWatchdog(appContext)
+            }
         } catch (e: CancellationException) {
             android.util.Log.d("OlcRtcManager", "connectInternal cancelled, cleaning up")
             // transport should already be cleaned up by startAndWait's cancellation handler
