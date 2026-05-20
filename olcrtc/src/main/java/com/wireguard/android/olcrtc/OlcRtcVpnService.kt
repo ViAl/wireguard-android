@@ -819,7 +819,30 @@ class OlcRtcVpnService : VpnService() {
      *
      * Returns true if the full path works, false otherwise.
      */
+    /**
+     * Data class for SOCKS5 probe target configuration.
+     */
+    private data class Socks5Target(
+        val typeLabel: String,  // e.g. "IPv4", "domain"
+        val atyp: Int,          // SOCKS5 address type: 0x01=IPv4, 0x03=domain
+        val host: String,       // target host
+        val hostBytes: ByteArray, // pre-computed host bytes
+        val port: Int           // target port
+    )
+
+    /**
+     * SOCKS5 e2e probe with enhanced diagnostics.
+     * Tries multiple probe targets (IPv4 literal, domain) and logs each result.
+     * Returns true if ANY target succeeds with SOCKS5 CONNECT + HTTP data.
+     */
     private fun performSocks5Probe(socksPort: Int): Boolean {
+        // Define probe targets: IPv4 literal (ATYP=0x01) and domain (ATYP=0x03)
+        val targets = listOf(
+            Socks5Target("IPv4", 0x01, "1.1.1.1", byteArrayOf(1, 1, 1, 1), 80),
+            Socks5Target("domain", 0x03, "1.1.1.1", "1.1.1.1".toByteArray(), 80),
+            Socks5Target("domain", 0x03, "example.com", "example.com".toByteArray(), 80)
+        )
+
         var sock: java.net.Socket? = null
         try {
             val connectStart = System.currentTimeMillis()
@@ -843,84 +866,55 @@ class OlcRtcVpnService : VpnService() {
                 sock.close(); sock = null; return false
             }
 
-            // ── SOCKS5 CONNECT to 1.1.1.1:80 ──
-            val targetHost = "1.1.1.1"
-            val targetPort = 80
-            val hostBytes = targetHost.toByteArray()
-            val req = ByteArray(7 + hostBytes.size)
-            req[0] = 0x05  // version
-            req[1] = 0x01  // CONNECT
-            req[2] = 0x00  // reserved
-            req[3] = 0x03  // domain name
-            req[4] = hostBytes.size.toByte()
-            System.arraycopy(hostBytes, 0, req, 5, hostBytes.size)
-            req[5 + hostBytes.size] = ((targetPort shr 8) and 0xFF).toByte()
-            req[6 + hostBytes.size] = (targetPort and 0xFF).toByte()
-            val connectReqStart = System.currentTimeMillis()
-            sock.outputStream.write(req)
-
-            // Read CONNECT response header (4 bytes: VER, REP, RSV, ATYP)
-            val respHdr = ByteArray(4)
-            if (!readFully(sock, respHdr, 0, 4)) {
-                android.util.Log.w("OlcRTC-Probe", "SOCKS5 CONNECT response read failed (EOF)")
-                sock.close(); sock = null; return false
-            }
-
-            val repCode = respHdr[1].toInt() and 0xFF
-            if (repCode != 0x00) {
+            // Try each probe target
+            for (target in targets) {
+                val targetStart = System.currentTimeMillis()
+                val repCode = trySocks5Connect(sock!!, target)
+                val elapsed = System.currentTimeMillis() - targetStart
                 val reason = SOCKS5_REP_CODES[repCode] ?: "unknown ($repCode)"
-                android.util.Log.w("OlcRTC-Probe",
-                    "SOCKS5 CONNECT rejected: REP=$repCode ($reason), " +
-                    "elapsed=${System.currentTimeMillis() - connectReqStart}ms")
-                sock.close(); sock = null; return false
-            }
 
-            // Read BND.ADDR + BND.PORT based on address type
-            val addrType = respHdr[3].toInt() and 0xFF
-            val addrLen: Int = when (addrType) {
-                0x01 -> 4 + 2   // IPv4 + port
-                0x03 -> {
-                    val lenByte = sock.inputStream.read()
-                    if (lenByte < 0) { sock.close(); return false }
-                    lenByte + 2   // domain name + port
-                }
-                0x04 -> 16 + 2  // IPv6 + port
-                else -> {
-                    android.util.Log.w("OlcRTC-Probe",
-                        "Unknown SOCKS5 BND address type: $addrType")
-                    0
-                }
-            }
-            if (addrLen > 0) {
-                val bindAddr = ByteArray(addrLen)
-                if (!readFully(sock, bindAddr, 0, addrLen)) {
-                    sock.close(); sock = null; return false
-                }
-            }
-
-            android.util.Log.d("OlcRTC-Probe",
-                "SOCKS5 CONNECT to $targetHost:$targetPort succeeded " +
-                "in ${System.currentTimeMillis() - connectReqStart}ms")
-
-            // ── Send minimal HTTP request to confirm data flow ──
-            val httpReq = "GET / HTTP/1.0\r\nHost: $targetHost\r\n\r\n"
-            sock.outputStream.write(httpReq.toByteArray())
-
-            // Read some response bytes — just need to confirm data arrives
-            sock.soTimeout = 10_000  // 10s read timeout
-            val httpResp = ByteArray(256)
-            val n = sock.inputStream.read(httpResp)
-
-            if (n > 0) {
-                val preview = String(httpResp, 0, n.coerceAtMost(128))
                 android.util.Log.d("OlcRTC-Probe",
-                    "HTTP response from $targetHost: $n bytes, preview: ${preview.take(80)}")
-                sock.close(); sock = null
-                return true
+                    "Probe result: type=${target.typeLabel}, ATYP=0x${target.atyp.toString(16)}, " +
+                    "host=${target.host}, port=${target.port}, REP=$repCode ($reason), " +
+                    "elapsed=${elapsed}ms")
+
+                if (repCode == 0x00) {
+                    // CONNECT succeeded — send HTTP request through the tunnel
+                    sock!!.outputStream.write("GET / HTTP/1.0\r\nHost: ${target.host}\r\n\r\n".toByteArray())
+                    sock!!.soTimeout = 10_000
+                    val httpResp = ByteArray(256)
+                    val n = sock!!.inputStream.read(httpResp)
+
+                    if (n > 0) {
+                        val preview = String(httpResp, 0, n.coerceAtMost(128))
+                        android.util.Log.d("OlcRTC-Probe",
+                            "HTTP response from ${target.host}: $n bytes, preview: ${preview.take(80)}")
+                        sock!!.close(); sock = null
+                        return true
+                    }
+                    android.util.Log.w("OlcRTC-Probe",
+                        "No HTTP response data from ${target.host} after CONNECT success")
+                }
+
+                // Reconnect socket for next target (SOCKS5 connection is closed after each attempt)
+                try { sock?.close() } catch (_: Exception) { }
+                sock = java.net.Socket()
+                sock!!.connect(java.net.InetSocketAddress("127.0.0.1", socksPort), 5_000)
+                // Re-send greeting for new connection
+                sock!!.outputStream.write(byteArrayOf(0x05, 0x01, 0x00))
+                val greetAgain = ByteArray(2)
+                if (!readFully(sock!!, greetAgain, 0, 2) ||
+                    greetAgain[0] != 0x05.toByte() || greetAgain[1] != 0x00.toByte()) {
+                    android.util.Log.w("OlcRTC-Probe",
+                        "Failed to re-greeting after target ${target.typeLabel}")
+                    sock!!.close(); sock = null
+                    return false
+                }
             }
-            android.util.Log.w("OlcRTC-Probe",
-                "No HTTP response data from $targetHost after CONNECT success")
-            sock.close(); sock = null
+
+            // All targets failed
+            sock?.close()
+            sock = null
             return false
         } catch (e: java.net.SocketTimeoutException) {
             android.util.Log.w("OlcRTC-Probe",
@@ -932,6 +926,81 @@ class OlcRtcVpnService : VpnService() {
                 "SOCKS5 probe failed: ${e.message}")
             try { sock?.close() } catch (_: Exception) { }
             return false
+        }
+    }
+
+    /**
+     * Perform a single SOCKS5 CONNECT request on an already-greeted socket.
+     * Returns the REP code (0x00 = success).
+     */
+    private fun trySocks5Connect(sock: java.net.Socket, target: Socks5Target): Int {
+        return try {
+            val req = when (target.atyp) {
+                0x01 -> {
+                    // IPv4 literal: ATYP=0x01, addr is 4 bytes
+                    ByteArray(10).apply {
+                        this[0] = 0x05    // version
+                        this[1] = 0x01    // CONNECT
+                        this[2] = 0x00    // reserved
+                        this[3] = 0x01    // IPv4
+                        System.arraycopy(target.hostBytes, 0, this, 4, 4)
+                        this[8] = ((target.port shr 8) and 0xFF).toByte()
+                        this[9] = (target.port and 0xFF).toByte()
+                    }
+                }
+                0x03 -> {
+                    // Domain name: ATYP=0x03
+                    ByteArray(7 + target.hostBytes.size).apply {
+                        this[0] = 0x05    // version
+                        this[1] = 0x01    // CONNECT
+                        this[2] = 0x00    // reserved
+                        this[3] = 0x03    // domain
+                        this[4] = target.hostBytes.size.toByte()
+                        System.arraycopy(target.hostBytes, 0, this, 5, target.hostBytes.size)
+                        this[5 + target.hostBytes.size] = ((target.port shr 8) and 0xFF).toByte()
+                        this[6 + target.hostBytes.size] = (target.port and 0xFF).toByte()
+                    }
+                }
+                else -> return 0xFF // unsupported address type
+            }
+
+            sock.outputStream.write(req)
+
+            // Read CONNECT response header (4 bytes: VER, REP, RSV, ATYP)
+            val respHdr = ByteArray(4)
+            if (!readFully(sock, respHdr, 0, 4)) {
+                return 0xFE // read error
+            }
+
+            val repCode = respHdr[1].toInt() and 0xFF
+            if (repCode != 0x00) {
+                return repCode
+            }
+
+            // Consume BND.ADDR + BND.PORT
+            val addrType = respHdr[3].toInt() and 0xFF
+            val addrLen: Int = when (addrType) {
+                0x01 -> 4 + 2
+                0x03 -> {
+                    val lenByte = sock.inputStream.read()
+                    if (lenByte < 0) return 0xFD
+                    lenByte + 2
+                }
+                0x04 -> 16 + 2
+                else -> 0
+            }
+            if (addrLen > 0) {
+                val bindAddr = ByteArray(addrLen)
+                if (!readFully(sock, bindAddr, 0, addrLen)) {
+                    return 0xFC
+                }
+            }
+
+            0x00 // SUCCESS
+        } catch (e: Exception) {
+            android.util.Log.w("OlcRTC-Probe",
+                "trySocks5Connect error for ${target.typeLabel}/${target.host}: ${e.message}")
+            0xFF
         }
     }
 
