@@ -848,6 +848,7 @@ class OlcRtcVpnService : VpnService() {
             val connectStart = System.currentTimeMillis()
             sock = java.net.Socket()
             sock.connect(java.net.InetSocketAddress("127.0.0.1", socksPort), 15_000)
+            sock.soTimeout = 15_000
             android.util.Log.d("OlcRTC-Probe",
                 "SOCKS socket connected to 127.0.0.1:$socksPort in ${System.currentTimeMillis() - connectStart}ms")
 
@@ -900,6 +901,7 @@ class OlcRtcVpnService : VpnService() {
                 try { sock?.close() } catch (_: Exception) { }
                 sock = java.net.Socket()
                 sock!!.connect(java.net.InetSocketAddress("127.0.0.1", socksPort), 5_000)
+                sock!!.soTimeout = 15_000
                 // Re-send greeting for new connection
                 sock!!.outputStream.write(byteArrayOf(0x05, 0x01, 0x00))
                 val greetAgain = ByteArray(2)
