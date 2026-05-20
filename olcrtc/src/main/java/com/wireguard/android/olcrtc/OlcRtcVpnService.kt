@@ -79,6 +79,10 @@ class OlcRtcVpnService : VpnService() {
     /** Tracked by SocketProtector — set to true if any protect(fd) returns false. */
     private val protectFailed = AtomicBoolean(false)
 
+    /** Current step during configureMobileProviders, used by watchdog. */
+    @Volatile
+    private var configureStep = ""
+
     /** Reply Messenger passed by Transport in the main process for IPC status messages. */
     private var replyMessenger: Messenger? = null
 
@@ -164,6 +168,15 @@ class OlcRtcVpnService : VpnService() {
         const val MSG_PROBE_SUCCESS = 10
         const val MSG_PROBE_FAILURE = 11
 
+        // ── Stage-specific startup MSG constants ──
+        const val MSG_CONFIGURE_PROVIDERS_BEGIN = 20
+        const val MSG_CONFIGURE_PROVIDERS_DONE = 21
+        const val MSG_GO_START_BEGIN = 22
+        const val MSG_GO_START_DONE = 23
+        const val MSG_GO_WAIT_READY_BEGIN = 24
+        const val MSG_GO_WAIT_READY_DONE = 25
+        const val MSG_TUN_SETUP_BEGIN = 26
+
         // ── Task 7: Debug kill-switch ──
         private const val OLCRTC_SKIP_MOBILE_STOP_ON_STARTUP_FAILURE = false // DEBUG ONLY
     }
@@ -207,6 +220,25 @@ class OlcRtcVpnService : VpnService() {
         android.util.Log.d("OlcRtcVpnService",
             "VpnService created, session=$session, expected=$expectedServiceReadySession, " +
             "currentInstance set")
+        logLoadedLibraries("olcrtc-vpn-service-oncreate")
+    }
+
+    private fun logLoadedLibraries(label: String) {
+        try {
+            val maps = java.io.File("/proc/self/maps").readText()
+            val processName = if (Build.VERSION.SDK_INT >= 28) {
+                android.app.Application.getProcessName()
+            } else {
+                "<unknown>"
+            }
+            android.util.Log.d("OlcRtcVpnService", "$label " +
+                "process=$processName pid=${android.os.Process.myPid()} " +
+                "hasWgGo=${maps.contains("libwg-go.so")} " +
+                "hasGoJni=${maps.contains("libgojni.so")} " +
+                "hasOlcRtcTun2Socks=${maps.contains("libolcrtc_tun2socks.so")}")
+        } catch (e: Exception) {
+            android.util.Log.w("OlcRtcVpnService", "logLoadedLibraries failed", e)
+        }
     }
 
     /**
@@ -348,11 +380,26 @@ class OlcRtcVpnService : VpnService() {
 
                 android.util.Log.d("OlcRtcVpnService", "Go client start begin: carrier=${config.carrier}")
 
-                // Step 1: Configure Mobile providers
-                configureMobileProviders()
+                // ── Step 1: Configure Mobile providers ──
+                sendStatus(MSG_CONFIGURE_PROVIDERS_BEGIN)
 
-                // Step 2: Start Go client
+                // Watchdog for configureMobileProviders timeout
+                val watchdog = Thread {
+                    Thread.sleep(5_000)
+                    if (configureStep.isNotEmpty()) {
+                        android.util.Log.e("OlcRtcVpnService",
+                            "configureMobileProviders TIMEOUT — stuck at step: $configureStep")
+                    }
+                }.apply { isDaemon = true; name = "OlcRTC-ConfigureWatchdog" }
+                watchdog.start()
+
+                configureMobileProviders()
+                sendStatus(MSG_CONFIGURE_PROVIDERS_DONE)
+
+                // ── Step 2: Start Go client ──
+                sendStatus(MSG_GO_START_BEGIN)
                 startGoClient(config)
+                sendStatus(MSG_GO_START_DONE)
 
                 // Step 3: Go ready confirmed → proceed
                 android.util.Log.d("OlcRtcVpnService", "Go client start end: success, carrier=${config.carrier}")
@@ -361,6 +408,8 @@ class OlcRtcVpnService : VpnService() {
                 // Task 1+5+6: After Go waitReady succeeds, proceed directly to ACTION_START / TUN.
                 // No blocking SOCKS probe. If we keep a probe, it runs async as diagnostic on IO.
                 android.util.Log.d("OlcRtcVpnService", "Proceeding to establish TUN (skipping SOCKS probe gate)")
+
+                logCliEquivalent(config)
 
                 // Post TUN + tun2socks setup to main thread (VpnService.Builder must be on main)
                 Handler(Looper.getMainLooper()).post {
@@ -378,13 +427,18 @@ class OlcRtcVpnService : VpnService() {
 
     /**
      * Configure Mobile providers (socket protector, log writer).
-     * Called on goDispatcher thread (Task 4: dedicated single-thread dispatcher).
+     * Called on goExecutor thread (Task 4: dedicated single-thread dispatcher).
+     *
+     * Uses step tracking for watchdog timeout detection and per-call logging
+     * to isolate which Mobile.* call hangs.
      */
     private fun configureMobileProviders() {
+        configureStep = "begin"
         try {
             android.util.Log.d("OlcRtcVpnService", "configureMobileProviders begin (thread=${Thread.currentThread().name})")
 
-            // Socket protector uses THIS VpnService instance (in :olcrtc process)
+            configureStep = "Mobile.setProtector"
+            android.util.Log.d("OlcRtcVpnService", "Mobile.setProtector begin")
             Mobile.setProtector(object : SocketProtector {
                 override fun protect(fd: Long): Boolean {
                     val result = this@OlcRtcVpnService.protect(fd.toInt())
@@ -393,17 +447,27 @@ class OlcRtcVpnService : VpnService() {
                     return result
                 }
             })
+            android.util.Log.d("OlcRtcVpnService", "Mobile.setProtector done")
 
+            configureStep = "Mobile.setLogWriter"
+            android.util.Log.d("OlcRtcVpnService", "Mobile.setLogWriter begin")
             Mobile.setLogWriter(object : LogWriter {
                 override fun writeLog(msg: String?) {
                     android.util.Log.d("OlcRtcVpnService", "Go: ${msg ?: ""}")
                 }
             })
+            android.util.Log.d("OlcRtcVpnService", "Mobile.setLogWriter done")
 
+            configureStep = "Mobile.setProviders"
+            android.util.Log.d("OlcRtcVpnService", "Mobile.setProviders begin")
             Mobile.setProviders()
+            android.util.Log.d("OlcRtcVpnService", "Mobile.setProviders done")
+
+            configureStep = ""
             android.util.Log.d("OlcRtcVpnService", "Mobile providers configured")
         } catch (e: Exception) {
-            android.util.Log.e("OlcRtcVpnService", "configureMobileProviders failed", e)
+            android.util.Log.e("OlcRtcVpnService",
+                "configureMobileProviders failed at step: $configureStep", e)
             throw e
         }
     }
@@ -443,7 +507,9 @@ class OlcRtcVpnService : VpnService() {
             goClientStarted = true
 
             android.util.Log.d("OlcRtcVpnService", "Go waitReady begin (25s timeout)")
+            sendStatus(MSG_GO_WAIT_READY_BEGIN)
             Mobile.waitReady(25_000L)
+            sendStatus(MSG_GO_WAIT_READY_DONE)
             android.util.Log.d("OlcRtcVpnService", "Go waitReady completed, protectFailed=${protectFailed.get()}")
 
             if (protectFailed.get()) {
@@ -462,11 +528,28 @@ class OlcRtcVpnService : VpnService() {
     }
 
     /**
+     * Log the equivalent CLI command for comparison.
+     */
+    private fun logCliEquivalent(config: OlcRtcConfig) {
+        android.util.Log.d("OlcRtcVpnService", """
+            Equivalent CLI:
+            olcrtc -mode cnc -carrier ${config.carrier} -transport ${config.transport} \
+              -id ${config.roomId} -client-id ${config.clientId} \
+              -key ${config.keyHex.take(8)}... \
+              -link direct -dns ${config.dnsServer} \
+              -socks-host 127.0.0.1 -socks-port ${config.socksPort} \
+              -vp8-fps ${config.vp8Fps} -vp8-batch ${config.vp8BatchSize}
+        """.trimIndent())
+    }
+
+    /**
      * Establish TUN interface and start tun2socks.
      * Called on main thread (VpnService.Builder requires it).
      */
     private fun establishTunAndStartTun2socks(config: OlcRtcConfig) {
         if (isRunning) return
+
+        sendStatus(MSG_TUN_SETUP_BEGIN)
 
         val currentSession = sessionCounter.incrementAndGet()
 

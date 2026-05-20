@@ -217,6 +217,14 @@ class OlcRtcTransport(private val appContext: Context) {
             OlcRtcVpnService.MSG_TUN2SOCKS_EXITED -> VpnStatusEvent.TUN2SOCKS_EXITED
             OlcRtcVpnService.MSG_ERROR -> VpnStatusEvent.ERROR
             OlcRtcVpnService.MSG_VPN_STOPPED -> VpnStatusEvent.VPN_STOPPED
+            // Stage-specific startup messages — internal diagnostics, no event
+            OlcRtcVpnService.MSG_CONFIGURE_PROVIDERS_BEGIN -> null
+            OlcRtcVpnService.MSG_CONFIGURE_PROVIDERS_DONE -> null
+            OlcRtcVpnService.MSG_GO_START_BEGIN -> null
+            OlcRtcVpnService.MSG_GO_START_DONE -> null
+            OlcRtcVpnService.MSG_GO_WAIT_READY_BEGIN -> null
+            OlcRtcVpnService.MSG_GO_WAIT_READY_DONE -> null
+            OlcRtcVpnService.MSG_TUN_SETUP_BEGIN -> null
             else -> null
         }
     }
@@ -270,6 +278,28 @@ class OlcRtcTransport(private val appContext: Context) {
             }
             OlcRtcVpnService.MSG_VPN_STOPPED -> {
                 android.util.Log.d("OlcRtcTransport", "MSG_VPN_STOPPED received from :olcrtc")
+            }
+            // Stage-specific startup messages — just log for diagnostics
+            OlcRtcVpnService.MSG_CONFIGURE_PROVIDERS_BEGIN -> {
+                android.util.Log.d("OlcRtcTransport", "MSG_CONFIGURE_PROVIDERS_BEGIN from :olcrtc")
+            }
+            OlcRtcVpnService.MSG_CONFIGURE_PROVIDERS_DONE -> {
+                android.util.Log.d("OlcRtcTransport", "MSG_CONFIGURE_PROVIDERS_DONE from :olcrtc")
+            }
+            OlcRtcVpnService.MSG_GO_START_BEGIN -> {
+                android.util.Log.d("OlcRtcTransport", "MSG_GO_START_BEGIN from :olcrtc")
+            }
+            OlcRtcVpnService.MSG_GO_START_DONE -> {
+                android.util.Log.d("OlcRtcTransport", "MSG_GO_START_DONE from :olcrtc")
+            }
+            OlcRtcVpnService.MSG_GO_WAIT_READY_BEGIN -> {
+                android.util.Log.d("OlcRtcTransport", "MSG_GO_WAIT_READY_BEGIN from :olcrtc")
+            }
+            OlcRtcVpnService.MSG_GO_WAIT_READY_DONE -> {
+                android.util.Log.d("OlcRtcTransport", "MSG_GO_WAIT_READY_DONE from :olcrtc")
+            }
+            OlcRtcVpnService.MSG_TUN_SETUP_BEGIN -> {
+                android.util.Log.d("OlcRtcTransport", "MSG_TUN_SETUP_BEGIN from :olcrtc")
             }
         }
     }

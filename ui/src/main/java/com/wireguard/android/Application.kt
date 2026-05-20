@@ -88,9 +88,51 @@ class Application : android.app.Application() {
         return backend
     }
 
+    private fun isOlcRtcProcess(): Boolean {
+        val processName = if (Build.VERSION.SDK_INT >= 28) {
+            android.app.Application.getProcessName()
+        } else {
+            try {
+                val am = getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+                val pid = android.os.Process.myPid()
+                val infos = am.runningAppProcesses
+                infos?.firstOrNull { it.pid == pid }?.processName
+            } catch (e: Exception) {
+                null
+            }
+        }
+        return processName?.endsWith(":olcrtc") == true
+    }
+
+    private fun logLoadedLibraries(label: String) {
+        try {
+            val maps = java.io.File("/proc/self/maps").readText()
+            val processName = if (Build.VERSION.SDK_INT >= 28) {
+                android.app.Application.getProcessName()
+            } else {
+                "<unknown>"
+            }
+            Log.d(TAG, "$label process=$processName pid=${android.os.Process.myPid()} " +
+                "hasWgGo=${maps.contains("libwg-go.so")} " +
+                "hasGoJni=${maps.contains("libgojni.so")} " +
+                "hasOlcRtcTun2Socks=${maps.contains("libolcrtc_tun2socks.so")}")
+        } catch (e: Exception) {
+            Log.w(TAG, "logLoadedLibraries failed", e)
+        }
+    }
+
     override fun onCreate() {
         Log.i(TAG, USER_AGENT)
         super.onCreate()
+
+        if (isOlcRtcProcess()) {
+            Log.i(TAG, ":olcrtc process detected — skipping full WireGuard Application init")
+            logLoadedLibraries("after-detection")
+            return
+        }
+
+        logLoadedLibraries("before-init")
+
         WorkProfileLogger.init(this)
         DynamicColors.applyToActivitiesIfAvailable(this)
         rootShell = RootShell(applicationContext)
@@ -148,6 +190,8 @@ class Application : android.app.Application() {
             }
         }
         Updater.monitorForUpdates()
+
+        logLoadedLibraries("after-init")
 
         if (BuildConfig.DEBUG) {
             StrictMode.setVmPolicy(VmPolicy.Builder().detectAll().penaltyLog().build())
