@@ -602,31 +602,94 @@ class OlcRtcVpnService : VpnService() {
     private var statsPollingActive = false
     private var statsPollThread: Thread? = null
 
+    // ── SOCKS5 REP code descriptions ──
+    private val SOCKS5_REP_CODES = mapOf(
+        0x00 to "Success",
+        0x01 to "General SOCKS server failure",
+        0x02 to "Connection not allowed by ruleset",
+        0x03 to "Network unreachable",
+        0x04 to "Host unreachable",
+        0x05 to "Connection refused",
+        0x06 to "TTL expired",
+        0x07 to "Command not supported",
+        0x08 to "Address type not supported"
+    )
+
     /**
      * e2e data-path probe: perform SOCKS5 CONNECT through 127.0.0.1:socksPort
-     * to 1.1.1.1:443. This exercises the full path:
-     * SOCKS → Go client → OpenStream → carrier → server peer → internet.
+     * to a known endpoint. If SOCKS5 succeeds, also run an HTTP request through
+     * the VPN to verify the full TUN → tun2socks → Go → server → internet path.
      *
-     * Successful TCP + HTTP handshake → MSG_PROBE_SUCCESS.
-     * Any failure → MSG_PROBE_FAILURE.
+     * Retries up to 3 times with 3s delay. Total timeout ~60s.
+     *
+     * Successful SOCKS5 + HTTP → MSG_PROBE_SUCCESS.
+     * All attempts failed → MSG_PROBE_FAILURE with reason.
      */
     private fun startE2eProbe(config: OlcRtcConfig) {
         val socksPort = config.socksPort
         Thread {
-            try {
-                android.util.Log.d("OlcRtcVpnService", "e2e SOCKS5 probe begin (port=$socksPort)")
-                val success = performSocks5Probe(socksPort)
-                if (success) {
-                    android.util.Log.d("OlcRtcVpnService", "e2e SOCKS5 probe SUCCESS")
-                    sendStatus(MSG_PROBE_SUCCESS)
-                } else {
-                    android.util.Log.e("OlcRtcVpnService", "e2e SOCKS5 probe FAILED")
-                    sendStatus(MSG_PROBE_FAILURE, "OlcRTC remote stream timeout")
+            val maxAttempts = 3
+            val retryDelayMs = 3_000L
+            val startTimeMs = System.currentTimeMillis()
+            val totalTimeoutMs = 60_000L
+
+            // Log pre-probe tun2socks stats
+            logTun2socksStats("pre-probe")
+
+            for (attempt in 1..maxAttempts) {
+                try {
+                    val elapsed = System.currentTimeMillis() - startTimeMs
+                    if (elapsed >= totalTimeoutMs) {
+                        android.util.Log.w("OlcRTC-Probe",
+                            "e2e probe total timeout reached after $elapsed ms")
+                        break
+                    }
+
+                    android.util.Log.d("OlcRTC-Probe",
+                        "e2e SOCKS5 probe attempt $attempt/$maxAttempts (port=$socksPort, elapsed=${elapsed}ms)")
+
+                    val socksSuccess = performSocks5Probe(socksPort)
+                    if (socksSuccess) {
+                        android.util.Log.d("OlcRTC-Probe",
+                            "e2e SOCKS5 probe attempt $attempt SUCCESS")
+
+                        // SOCKS5 works — now run HTTP-through-VPN to confirm full path
+                        val httpSuccess = performHttpThroughVpnProbe(config)
+                        if (httpSuccess) {
+                            // Log post-probe tun2socks stats
+                            logTun2socksStats("post-probe")
+
+                            android.util.Log.d("OlcRTC-Probe",
+                                "e2e HTTP-through-VPN probe SUCCESS — full data path confirmed")
+                            sendStatus(MSG_PROBE_SUCCESS)
+                            return@Thread
+                        } else {
+                            android.util.Log.w("OlcRTC-Probe",
+                                "SOCKS5 OK but HTTP-through-VPN failed on attempt $attempt")
+                        }
+                    } else {
+                        android.util.Log.w("OlcRTC-Probe",
+                            "e2e SOCKS5 probe attempt $attempt FAILED, retrying in ${retryDelayMs}ms...")
+                    }
+
+                    if (attempt < maxAttempts) {
+                        Thread.sleep(retryDelayMs)
+                    }
+                } catch (e: Exception) {
+                    android.util.Log.e("OlcRTC-Probe",
+                        "e2e probe attempt $attempt error: ${e.message}", e)
+                    if (attempt < maxAttempts) {
+                        Thread.sleep(retryDelayMs)
+                    }
                 }
-            } catch (e: Exception) {
-                android.util.Log.e("OlcRtcVpnService", "e2e SOCKS5 probe error", e)
-                sendStatus(MSG_PROBE_FAILURE, "e2e probe error: ${e.message}")
             }
+
+            // All attempts failed
+            logTun2socksStats("post-probe-failed")
+            android.util.Log.e("OlcRTC-Probe",
+                "e2e probe FAILED after $maxAttempts attempts (${System.currentTimeMillis() - startTimeMs}ms)")
+            sendStatus(MSG_PROBE_FAILURE,
+                "OlcRTC remote stream timeout ($maxAttempts attempts)")
         }.apply { isDaemon = true; name = "OlcRTC-E2eProbe" }.start()
     }
 
@@ -637,18 +700,27 @@ class OlcRtcVpnService : VpnService() {
      * Returns true if the full path works, false otherwise.
      */
     private fun performSocks5Probe(socksPort: Int): Boolean {
+        var sock: java.net.Socket? = null
         try {
-            val sock = java.net.Socket()
+            val connectStart = System.currentTimeMillis()
+            sock = java.net.Socket()
             sock.connect(java.net.InetSocketAddress("127.0.0.1", socksPort), 15_000)
+            android.util.Log.d("OlcRTC-Probe",
+                "SOCKS socket connected to 127.0.0.1:$socksPort in ${System.currentTimeMillis() - connectStart}ms")
 
             // ── SOCKS5 greeting: version 5, 1 auth method (no auth) ──
             sock.outputStream.write(byteArrayOf(0x05, 0x01, 0x00))
             val greetingResp = ByteArray(2)
-            if (!readFully(sock, greetingResp, 0, 2)) { sock.close(); return false }
+            if (!readFully(sock, greetingResp, 0, 2)) {
+                android.util.Log.w("OlcRTC-Probe", "SOCKS5 greeting read failed (EOF)")
+                sock.close(); sock = null; return false
+            }
             if (greetingResp[0] != 0x05.toByte() || greetingResp[1] != 0x00.toByte()) {
-                android.util.Log.w("OlcRtcVpnService",
-                    "SOCKS5 greeting rejected: ${greetingResp[0]},${greetingResp[1]}")
-                sock.close(); return false
+                val ver = greetingResp[0].toInt() and 0xFF
+                val method = greetingResp[1].toInt() and 0xFF
+                android.util.Log.w("OlcRTC-Probe",
+                    "SOCKS5 greeting rejected: VER=$ver, METHOD=$method")
+                sock.close(); sock = null; return false
             }
 
             // ── SOCKS5 CONNECT to 1.1.1.1:80 ──
@@ -664,15 +736,23 @@ class OlcRtcVpnService : VpnService() {
             System.arraycopy(hostBytes, 0, req, 5, hostBytes.size)
             req[5 + hostBytes.size] = ((targetPort shr 8) and 0xFF).toByte()
             req[6 + hostBytes.size] = (targetPort and 0xFF).toByte()
+            val connectReqStart = System.currentTimeMillis()
             sock.outputStream.write(req)
 
             // Read CONNECT response header (4 bytes: VER, REP, RSV, ATYP)
             val respHdr = ByteArray(4)
-            if (!readFully(sock, respHdr, 0, 4)) { sock.close(); return false }
-            if (respHdr[1] != 0x00.toByte()) {
-                val repCode = respHdr[1].toInt() and 0xFF
-                android.util.Log.w("OlcRtcVpnService", "SOCKS5 CONNECT rejected: REP=$repCode")
-                sock.close(); return false
+            if (!readFully(sock, respHdr, 0, 4)) {
+                android.util.Log.w("OlcRTC-Probe", "SOCKS5 CONNECT response read failed (EOF)")
+                sock.close(); sock = null; return false
+            }
+
+            val repCode = respHdr[1].toInt() and 0xFF
+            if (repCode != 0x00) {
+                val reason = SOCKS5_REP_CODES[repCode] ?: "unknown ($repCode)"
+                android.util.Log.w("OlcRTC-Probe",
+                    "SOCKS5 CONNECT rejected: REP=$repCode ($reason), " +
+                    "elapsed=${System.currentTimeMillis() - connectReqStart}ms")
+                sock.close(); sock = null; return false
             }
 
             // Read BND.ADDR + BND.PORT based on address type
@@ -685,12 +765,22 @@ class OlcRtcVpnService : VpnService() {
                     lenByte + 2   // domain name + port
                 }
                 0x04 -> 16 + 2  // IPv6 + port
-                else -> 0
+                else -> {
+                    android.util.Log.w("OlcRTC-Probe",
+                        "Unknown SOCKS5 BND address type: $addrType")
+                    0
+                }
             }
-            val bindAddr = ByteArray(addrLen)
-            if (!readFully(sock, bindAddr, 0, addrLen)) { sock.close(); return false }
+            if (addrLen > 0) {
+                val bindAddr = ByteArray(addrLen)
+                if (!readFully(sock, bindAddr, 0, addrLen)) {
+                    sock.close(); sock = null; return false
+                }
+            }
 
-            android.util.Log.d("OlcRtcVpnService", "SOCKS5 CONNECT to $targetHost:$targetPort succeeded")
+            android.util.Log.d("OlcRTC-Probe",
+                "SOCKS5 CONNECT to $targetHost:$targetPort succeeded " +
+                "in ${System.currentTimeMillis() - connectReqStart}ms")
 
             // ── Send minimal HTTP request to confirm data flow ──
             val httpReq = "GET / HTTP/1.0\r\nHost: $targetHost\r\n\r\n"
@@ -698,19 +788,83 @@ class OlcRtcVpnService : VpnService() {
 
             // Read some response bytes — just need to confirm data arrives
             sock.soTimeout = 10_000  // 10s read timeout
-            val httpResp = ByteArray(64)
+            val httpResp = ByteArray(256)
             val n = sock.inputStream.read(httpResp)
-            sock.close()
 
             if (n > 0) {
-                val preview = String(httpResp, 0, n.coerceAtMost(64))
-                android.util.Log.d("OlcRtcVpnService", "HTTP response preview: ${preview.take(64)}")
+                val preview = String(httpResp, 0, n.coerceAtMost(128))
+                android.util.Log.d("OlcRTC-Probe",
+                    "HTTP response from $targetHost: $n bytes, preview: ${preview.take(80)}")
+                sock.close(); sock = null
                 return true
             }
-            android.util.Log.w("OlcRtcVpnService", "No HTTP response from $targetHost")
+            android.util.Log.w("OlcRTC-Probe",
+                "No HTTP response data from $targetHost after CONNECT success")
+            sock.close(); sock = null
+            return false
+        } catch (e: java.net.SocketTimeoutException) {
+            android.util.Log.w("OlcRTC-Probe",
+                "SOCKS5 probe socket timeout: ${e.message}")
+            try { sock?.close() } catch (_: Exception) { }
             return false
         } catch (e: Exception) {
-            android.util.Log.w("OlcRtcVpnService", "SOCKS5 probe failed: ${e.message}")
+            android.util.Log.w("OlcRTC-Probe",
+                "SOCKS5 probe failed: ${e.message}")
+            try { sock?.close() } catch (_: Exception) { }
+            return false
+        }
+    }
+
+    /**
+     * HTTP-through-VPN second probe: after SOCKS5 succeeds, make an HTTP request
+     * that is automatically routed through the Android VPN (TUN → tun2socks →
+     * Go client → carrier → server peer → internet).
+     *
+     * This confirms the FULL data path, not just the Go→server link.
+     *
+     * Uses HttpURLConnection which honors the system-wide VPN routing.
+     * The target is 1.1.1.1:80 (same as the SOCKS5 probe) for consistency.
+     */
+    private fun performHttpThroughVpnProbe(config: OlcRtcConfig): Boolean {
+        try {
+            val url = java.net.URL("http://1.1.1.1/")
+            val conn = url.openConnection() as java.net.HttpURLConnection
+            conn.connectTimeout = 10_000
+            conn.readTimeout = 10_000
+            conn.instanceFollowRedirects = false
+
+            val startMs = System.currentTimeMillis()
+            val responseCode = conn.responseCode
+            val elapsed = System.currentTimeMillis() - startMs
+
+            // Read response body (first 128 bytes for diagnostic)
+            val body = try {
+                conn.inputStream.bufferedReader().use { it.readText().take(80) }
+            } catch (_: Exception) { "<body read failed>" }
+            conn.disconnect()
+
+            android.util.Log.d("OlcRTC-Probe",
+                "HTTP-through-VPN to 1.1.1.1:80: HTTP $responseCode in ${elapsed}ms, " +
+                "body=${body.take(40)}")
+
+            // Any 2xx/3xx response means the VPN path works
+            if (responseCode in 200..399) {
+                return true
+            }
+            android.util.Log.w("OlcRTC-Probe",
+                "HTTP-through-VPN unexpected status: $responseCode")
+            return false
+        } catch (e: java.net.ConnectException) {
+            android.util.Log.w("OlcRTC-Probe",
+                "HTTP-through-VPN connection refused (no route through VPN): ${e.message}")
+            return false
+        } catch (e: java.net.SocketTimeoutException) {
+            android.util.Log.w("OlcRTC-Probe",
+                "HTTP-through-VPN timeout: ${e.message}")
+            return false
+        } catch (e: Exception) {
+            android.util.Log.w("OlcRTC-Probe",
+                "HTTP-through-VPN failed: ${e.message}")
             return false
         }
     }
@@ -743,20 +897,20 @@ class OlcRtcVpnService : VpnService() {
         if (statsPollingActive) return
         statsPollingActive = true
         statsPollThread = Thread {
-            android.util.Log.d("OlcRtcVpnService", "tun2socks stats polling started")
+            android.util.Log.d("OlcRTC-Stats", "tun2socks stats polling started")
             while (statsPollingActive) {
                 try {
                     Thread.sleep(10_000L)
                     if (!statsPollingActive) break
-                    logTun2socksStats()
+                    logTun2socksStats("periodic")
                 } catch (e: InterruptedException) {
                     Thread.currentThread().interrupt()
                     break
                 } catch (e: Exception) {
-                    android.util.Log.w("OlcRtcVpnService", "Stats polling error", e)
+                    android.util.Log.w("OlcRTC-Stats", "Stats polling error", e)
                 }
             }
-            android.util.Log.d("OlcRtcVpnService", "tun2socks stats polling stopped")
+            android.util.Log.d("OlcRTC-Stats", "tun2socks stats polling stopped")
         }.apply { isDaemon = true; name = "OlcRTC-StatsPoll" }.also { it.start() }
     }
 
@@ -767,14 +921,16 @@ class OlcRtcVpnService : VpnService() {
     }
 
     /**
-     * Log current tun2socks traffic counters (Task 7).
+     * Log current tun2socks traffic counters.
+     * @param tag optional context tag like "pre-probe", "post-probe", "periodic"
      */
-    private fun logTun2socksStats() {
+    private fun logTun2socksStats(tag: String = "") {
         try {
             val stats = getTun2socksStatsNative()
             if (stats != null && stats.size >= 4) {
-                android.util.Log.d("OlcRtcVpnService", """
-                    tun2socks stats:
+                val label = if (tag.isNotEmpty()) " [$tag]" else ""
+                android.util.Log.d("OlcRTC-Stats", """
+                    tun2socks stats$label:
                       tx_packets: ${stats[0]}
                       tx_bytes: ${stats[1]}
                       rx_packets: ${stats[2]}
@@ -782,7 +938,7 @@ class OlcRtcVpnService : VpnService() {
                 """.trimIndent())
             }
         } catch (e: Exception) {
-            android.util.Log.w("OlcRtcVpnService", "Failed to read tun2socks stats", e)
+            android.util.Log.w("OlcRTC-Stats", "Failed to read tun2socks stats", e)
         }
     }
 
