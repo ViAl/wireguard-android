@@ -10,15 +10,16 @@ The source code for these artifacts is available under their respective licenses
 - **Upstream:** OlcRTC Go client
 - **Source:** https://github.com/openlibrecommunity/olcrtc
 - **Commit SHA:** `028e94d4ce4e3772f826937c61e5465c4ced5755`
-- **SHA256 (arm64-v8a + x86_64):** `77c5ecf2f1532eb2a52f733bd1d47beb830f596317dde8b6e3f0eefb98a8a23f`
-- **License:** MIT
+- **SHA256:** `14e60dae88aa68de37275e1f4d432fe972f6ed2c69d89289ccceb3cf55360597`
+- **Built by:** CI (`olcrtc-aar` artifact of `.github/workflows/android-release.yml`, Go 1.27.4, gomobile v0.0.0-20261202152028-1141fba19917)
+- **License:** WTFPL v2 (see upstream LICENSE)
 
 ### libgojni.so (Go runtime JNI bridge)
 
 - **Built by:** gomobile bind
 - **Commit SHA:** `028e94d4ce4e3772f826937c61e5465c4ced5755` (same as olcrtc-classes.jar)
-- **SHA256 (arm64-v8a):** `561ad9beef951ebeff3373c35c9b5cfaeda8c5ec6f9f354030b1ab1931fe22d9`
-- **SHA256 (x86_64):** `561ad9beef951ebeff3373c35c9b5cfaeda8c5ec6f9f354030b1ab1931fe22d9`
+- **SHA256 (arm64-v8a, ELF e_machine 0xB7):** `c5e0638e2ca2fe3d32c1413f61f72220a3e2aed0435ef38656ce3caefdace6f5`
+- **SHA256 (x86_64, ELF e_machine 0x3E):** `5ed0300002f9ac3a35375ede9002098474575e4de390c91e36489a882985bf5c`
 - **License:** Go's BSD-style license (https://golang.org/LICENSE)
 
 ### libhev-socks5-tunnel.so (tun2socks)

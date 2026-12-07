@@ -8,6 +8,7 @@
  */
 
 #include <jni.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <android/log.h>
@@ -15,6 +16,26 @@
 #include "hev-main.h"
 
 #define TAG "OlcRtcVpnService-JNI"
+
+/*
+ * hev_socks5_tunnel_quit() busy-waits until the tunnel's event fd exists. Once the
+ * tunnel has exited (or before it has initialised after a config error) that fd is
+ * -1 and quit() never returns. So we track whether the tunnel is running and only
+ * call quit() while it is, from a detached thread so the caller never blocks.
+ * The :olcrtc process is killed after every session, so a quit() thread that loses
+ * the race with a self-exiting tunnel cannot affect a later session.
+ */
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_running = 0;
+static int g_quit_requested = 0;
+
+static void *
+quit_thread (void *arg)
+{
+    (void)arg;
+    hev_socks5_tunnel_quit ();
+    return NULL;
+}
 
 /*
  * Class:     com_wireguard_android_olcrtc_OlcRtcVpnService
@@ -44,7 +65,16 @@ Java_com_wireguard_android_olcrtc_OlcRtcVpnService_startTun2socksNative(
     __android_log_print(ANDROID_LOG_INFO, TAG,
                         "Starting tun2socks: config=%s, fd=%d", path, (int)tun_fd);
 
+    pthread_mutex_lock(&g_lock);
+    g_running = 1;
+    g_quit_requested = 0;
+    pthread_mutex_unlock(&g_lock);
+
     result = hev_socks5_tunnel_main_from_file(path, (int)tun_fd);
+
+    pthread_mutex_lock(&g_lock);
+    g_running = 0;
+    pthread_mutex_unlock(&g_lock);
 
     (*env)->ReleaseStringUTFChars(env, config_path, path);
 
@@ -63,8 +93,25 @@ JNIEXPORT void JNICALL
 Java_com_wireguard_android_olcrtc_OlcRtcVpnService_stopTun2socksNative(
     JNIEnv *env, jobject thiz)
 {
+    pthread_t t;
+    pthread_attr_t attr;
+
+    pthread_mutex_lock(&g_lock);
+    if (!g_running || g_quit_requested) {
+        pthread_mutex_unlock(&g_lock);
+        __android_log_print(ANDROID_LOG_INFO, TAG, "tun2socks not running, nothing to stop");
+        return;
+    }
+    g_quit_requested = 1;
+    pthread_mutex_unlock(&g_lock);
+
     __android_log_print(ANDROID_LOG_INFO, TAG, "Stopping tun2socks");
-    hev_socks5_tunnel_quit();
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&t, &attr, quit_thread, NULL) != 0) {
+        __android_log_print(ANDROID_LOG_ERROR, TAG, "Failed to start quit thread");
+    }
+    pthread_attr_destroy(&attr);
 }
 
 /*

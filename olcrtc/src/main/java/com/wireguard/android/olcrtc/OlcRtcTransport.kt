@@ -96,10 +96,13 @@ class OlcRtcTransport(private val appContext: Context) {
     private var tun2socksStartedDeferred: CompletableDeferred<Unit>? = null
     private var probeResultDeferred: CompletableDeferred<Unit>? = null
     private var stoppedDeferred: CompletableDeferred<String?>? = null
+    /** The service reported VPN_STOPPED for the current session: a later disconnect is not a crash. */
+    @Volatile private var vpnStoppedSeen = false
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             val messenger = binder?.let { Messenger(it) } ?: return
+            mainHandler.removeCallbacks(startupCrashCheck)
             serviceMessenger = messenger
             try {
                 messenger.send(Message.obtain(null, OlcRtcVpnService.MSG_REGISTER_CLIENT).apply {
@@ -111,21 +114,55 @@ class OlcRtcTransport(private val appContext: Context) {
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            // Only called when the :olcrtc process dies.
+            // Called both when the service is destroyed normally (our binding has no
+            // BIND_AUTO_CREATE) and when the :olcrtc process dies. Only the latter, without a
+            // prior VPN_STOPPED, is a crash.
             serviceMessenger = null
-            android.util.Log.w(TAG, ":olcrtc process died")
-            val reason = "OlcRTC VPN process stopped unexpectedly"
-            failPendingStartup(reason)
-            stoppedDeferred?.complete(reason)
-            if (_state.value == OlcRtcTransportState.READY) {
-                _state.value = OlcRtcTransportState.ERROR
-                listener?.invoke(VpnStatusEvent.PROCESS_DIED, reason)
+            if (vpnStoppedSeen || _state.value == OlcRtcTransportState.STOPPING ||
+                _state.value == OlcRtcTransportState.IDLE
+            ) {
+                android.util.Log.d(TAG, "OlcRTC service disconnected after stop")
+                return
             }
+            if (_state.value == OlcRtcTransportState.STARTING) {
+                // During startup the previous session's service instance may just have been
+                // destroyed while PREPARE creates a new one: a crash only if it does not come back.
+                mainHandler.removeCallbacks(startupCrashCheck)
+                mainHandler.postDelayed(startupCrashCheck, STARTUP_RECONNECT_GRACE_MS)
+                return
+            }
+            onProcessDied()
+        }
+
+        override fun onBindingDied(name: ComponentName?) {
+            // The binding will never reconnect (e.g. package update). Rebind if still needed.
+            android.util.Log.w(TAG, "OlcRTC binding died")
+            onServiceDisconnected(name)
+            unbind()
+            if (_state.value == OlcRtcTransportState.STARTING || _state.value == OlcRtcTransportState.READY) {
+                ensureBound()
+            }
+        }
+    }
+
+    private val startupCrashCheck = Runnable {
+        if (serviceMessenger == null && !vpnStoppedSeen) onProcessDied()
+    }
+
+    private fun onProcessDied() {
+        android.util.Log.w(TAG, ":olcrtc process died")
+        val reason = "OlcRTC VPN process stopped unexpectedly"
+        failPendingStartup(reason)
+        stoppedDeferred?.complete(reason)
+        if (_state.value == OlcRtcTransportState.READY) {
+            _state.value = OlcRtcTransportState.ERROR
+            listener?.invoke(VpnStatusEvent.PROCESS_DIED, reason)
         }
     }
 
     companion object {
         private const val TAG = "OlcRtcTransport"
+        private const val STARTUP_RECONNECT_GRACE_MS = 3_000L
     }
 
     private suspend fun <T> stage(timeoutMs: Long, message: String, block: suspend () -> T): T = try {
@@ -145,6 +182,7 @@ class OlcRtcTransport(private val appContext: Context) {
     suspend fun startAndWait(config: OlcRtcConfig, onEvent: VpnStatusListener? = null) {
         this.config = config
         listener = onEvent
+        vpnStoppedSeen = false
         _state.value = OlcRtcTransportState.STARTING
 
         try {
@@ -159,6 +197,7 @@ class OlcRtcTransport(private val appContext: Context) {
                 }
             }
 
+            vpnStoppedSeen = false
             serviceReadyDeferred = CompletableDeferred()
             goReadyDeferred = CompletableDeferred()
             tunEstablishedDeferred = CompletableDeferred()
@@ -211,6 +250,7 @@ class OlcRtcTransport(private val appContext: Context) {
     suspend fun attach(onEvent: VpnStatusListener): ServiceSnapshot? {
         if (!isServiceRunning()) return null
         listener = onEvent
+        vpnStoppedSeen = false
         withContext(Dispatchers.Main) { ensureBound() }
         val snapshot = withTimeoutOrNull(3_000) { snapshotDeferred.await() }
         if (snapshot == null || snapshot.phase == OlcRtcVpnService.PHASE_IDLE ||
@@ -282,6 +322,7 @@ class OlcRtcTransport(private val appContext: Context) {
             OlcRtcVpnService.MSG_RECONNECTING -> listener?.invoke(VpnStatusEvent.RECONNECTING, error)
             OlcRtcVpnService.MSG_RECONNECTED -> listener?.invoke(VpnStatusEvent.RECONNECTED, null)
             OlcRtcVpnService.MSG_VPN_STOPPED -> {
+                vpnStoppedSeen = true
                 failPendingStartup(error ?: "OlcRTC VPN stopped")
                 stoppedDeferred?.complete(error)
                 if (_state.value == OlcRtcTransportState.READY) {

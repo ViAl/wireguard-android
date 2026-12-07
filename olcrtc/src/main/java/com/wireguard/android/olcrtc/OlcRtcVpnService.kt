@@ -28,6 +28,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import mobile.LogWriter
 import mobile.Mobile
 import mobile.SocketProtector
@@ -52,7 +53,15 @@ class OlcRtcVpnService : VpnService() {
     private var vpnInterface: ParcelFileDescriptor? = null
     @Volatile private var isRunning = false          // TUN established
     @Volatile private var initPhase = false          // between PREPARE and teardown
-    @Volatile private var stopInProgress = false
+    /** Set (atomically) for the whole teardown; see [stopVpn]. */
+    private val stopping = AtomicBoolean(false)
+    private val stopInProgress: Boolean get() = stopping.get()
+    /** Bumped on every start and stop: work started for an older session must not touch the new one. */
+    private val sessionGen = AtomicLong(0)
+    /** A START that arrived while the previous session was still being torn down; run once teardown ends. */
+    private var pendingStart: OlcRtcConfig? = null   // main thread
+    /** startId of the latest onStartCommand; stopSelf(startId) never kills a newer start. */
+    @Volatile private var lastStartId = 0
     @Volatile private var phase = PHASE_IDLE
     @Volatile private var currentConfig: OlcRtcConfig? = null
     @Volatile private var selfRoutedThroughVpn = true
@@ -188,12 +197,15 @@ class OlcRtcVpnService : VpnService() {
         private const val STALL_CHECK_INTERVAL_MS = 30_000L
         private const val STALL_PROBE_FAILURES_BEFORE_RECONNECT = 2
         private const val NETWORK_SWITCH_DEBOUNCE_MS = 2_000L
+        private const val PROCESS_KILL_DELAY_MS = 1_000L
+        private const val TUN2SOCKS_JOIN_MS = 3_000L
     }
 
     // ───────────────────────────── lifecycle ─────────────────────────────
 
     override fun onCreate() {
         super.onCreate()
+        mainHandler.removeCallbacks(killProcessRunnable)
         ensureNativeBridgeLoaded()
         ensureGoJniLoaded()
         Log.d(TAG, "VpnService created in pid=${android.os.Process.myPid()}")
@@ -203,6 +215,7 @@ class OlcRtcVpnService : VpnService() {
         if (intent?.action == SERVICE_INTERFACE) super.onBind(intent) else controlMessenger.binder
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         when (intent?.action) {
             ACTION_PREPARE -> {
                 extractReplyMessenger(intent)
@@ -219,7 +232,11 @@ class OlcRtcVpnService : VpnService() {
                 startForegroundCompat(config?.name ?: "OlcRTC", "Connecting…")
                 if (config == null) {
                     sendStatus(MSG_ERROR, "Invalid OlcRTC config")
-                } else if (stopInProgress || phase != PHASE_IDLE) {
+                } else if (stopInProgress) {
+                    // Previous session is still tearing down (slow stop): start right after it.
+                    Log.d(TAG, "START while stopping — deferred until teardown finishes")
+                    pendingStart = config
+                } else if (phase != PHASE_IDLE) {
                     // The main process always stops a running session before starting a new one.
                     sendStatus(MSG_ERROR, "OlcRTC is already running")
                 } else {
@@ -229,7 +246,7 @@ class OlcRtcVpnService : VpnService() {
             ACTION_STOP -> stopVpn(reason = null)
             null -> {
                 // Restarted by the system without an intent: nothing to resume, shut down cleanly.
-                if (!isRunning && !initPhase) stopSelf()
+                if (!isRunning && !initPhase) stopSelf(startId)
             }
         }
         return Service.START_NOT_STICKY
@@ -243,6 +260,7 @@ class OlcRtcVpnService : VpnService() {
     override fun onDestroy() {
         Log.d(TAG, "onDestroy")
         unregisterNetworkCallback()
+        val wasActive = isRunning || initPhase || phase != PHASE_IDLE || stopInProgress
         if (isRunning || initPhase || phase != PHASE_IDLE) {
             stopVpn(reason = "OlcRTC service destroyed", stopService = false)
         }
@@ -251,6 +269,16 @@ class OlcRtcVpnService : VpnService() {
             goExecutor.shutdown()
         }
         super.onDestroy()
+        // The Go runtime and hev keep global state (credentials, a possibly stuck quit thread,
+        // leaked goroutines). The :olcrtc process exists only for this service, so end it once
+        // the service is gone and give the next session a clean process. A new start before the
+        // delay elapses cancels this in onCreate().
+        if (!wasActive) mainHandler.postDelayed(killProcessRunnable, PROCESS_KILL_DELAY_MS)
+    }
+
+    private val killProcessRunnable = Runnable {
+        Log.i(TAG, "Service gone — ending the :olcrtc process for a clean next session")
+        android.os.Process.killProcess(android.os.Process.myPid())
     }
 
     // ───────────────────────────── IPC ─────────────────────────────
@@ -290,7 +318,9 @@ class OlcRtcVpnService : VpnService() {
     // ───────────────────────────── startup ─────────────────────────────
 
     private fun onStartVpn(config: OlcRtcConfig) {
+        val gen = sessionGen.incrementAndGet()
         currentConfig = config
+        initPhase = true
         phase = PHASE_STARTING
         Log.d(
             TAG, "Start: carrier=${config.carrier} transport=${config.transport} " +
@@ -304,15 +334,21 @@ class OlcRtcVpnService : VpnService() {
                 configureMobileProviders()
                 sendStatus(MSG_CONFIGURE_PROVIDERS_DONE)
 
+                if (gen != sessionGen.get()) return@execute
                 sendStatus(MSG_GO_START_BEGIN)
                 startGoClient(config)
+                if (gen != sessionGen.get() || stopInProgress) {
+                    // Stopped while Go was starting: don't leave an orphan Go session behind.
+                    stopGoClient()
+                    return@execute
+                }
                 sendStatus(MSG_GO_START_DONE)
                 sendStatus(MSG_GO_READY)
 
-                if (stopInProgress || currentConfig !== config) return@execute
                 // VpnService.Builder / establish() on the main thread.
                 mainHandler.post { establishTunAndStartTun2socks(config) }
             } catch (e: Throwable) {
+                if (gen != sessionGen.get()) return@execute
                 val reason = "OlcRTC session failed to start: ${e.message ?: e.javaClass.simpleName}"
                 Log.e(TAG, reason, e)
                 sendStatus(MSG_ERROR, reason)
@@ -674,7 +710,10 @@ class OlcRtcVpnService : VpnService() {
     /** Runs on [goExecutor]. */
     private fun doReconnectAttempt() {
         val config = currentConfig
+        val gen = sessionGen.get()
         if (stopInProgress || config == null) return
+        // A stale attempt (queued before a previous attempt succeeded) must not tear down a working session.
+        if (!synchronized(reconnectLock) { reconnectInProgress }) return
         if (networkCallback != null && networkInitialized && primaryNetwork == null) {
             Log.d(TAG, "Reconnect paused: no network")
             waitingForNetwork = true
@@ -685,12 +724,16 @@ class OlcRtcVpnService : VpnService() {
         try {
             stopGoClient()
             startGoClient(config)
-            if (stopInProgress || currentConfig !== config) return
+            if (stopInProgress || gen != sessionGen.get()) {
+                stopGoClient()
+                return
+            }
             synchronized(reconnectLock) {
+                if (stopInProgress) return
                 reconnectInProgress = false
                 reconnectAttempt = 0
+                phase = PHASE_CONNECTED
             }
-            phase = PHASE_CONNECTED
             Log.i(TAG, "Reconnected after $attempt attempt(s)")
             sendStatus(MSG_RECONNECTED)
             updateNotification(config.name, "VPN is active")
@@ -796,16 +839,19 @@ class OlcRtcVpnService : VpnService() {
      * carrying [reason] (null = stop requested by the user).
      */
     private fun stopVpn(reason: String?, stopService: Boolean = true) {
-        if (stopInProgress) return
+        val stopStartId = lastStartId
         if (!isRunning && !initPhase && phase == PHASE_IDLE) {
+            if (stopInProgress) return
             sendStatus(MSG_VPN_STOPPED, reason)
-            if (stopService) mainHandler.post { stopSelfSafely() }
+            if (stopService) mainHandler.post { stopSelfSafely(stopStartId) }
             return
         }
-        stopInProgress = true
+        if (!stopping.compareAndSet(false, true)) return
+        sessionGen.incrementAndGet()
         phase = PHASE_STOPPING
         Log.d(TAG, "Stopping VPN, reason=${reason ?: "user request"}")
         probeSessionId++
+        tunSession++
         healthThread?.interrupt()
         healthThread = null
         synchronized(reconnectLock) {
@@ -818,17 +864,24 @@ class OlcRtcVpnService : VpnService() {
         val runnable = Runnable {
             try {
                 stopGoClient()
-                if (nativeBridgeLoaded && tun2socksStarted && tunThread != null) {
+                // A Go start may still be running on goExecutor; this queued stop runs after it.
+                runCatching { goExecutor.execute { stopGoClient() } }
+                val t = tunThread
+                // hev's quit() hangs if the tunnel has already exited, so only ask a live one
+                // (the JNI side also refuses when hev is not running, and never blocks).
+                if (nativeBridgeLoaded && tun2socksStarted && t != null && t.isAlive) {
                     runCatching { stopTun2socksNative() }.onFailure { Log.w(TAG, "stopTun2socksNative failed", it) }
                 }
-                tunThread?.let { t ->
-                    if (t.isAlive) runCatching { t.join(5_000) }
-                    if (t.isAlive) Log.w(TAG, "tun2socks thread did not exit in 5s")
+                if (t != null && t.isAlive) {
+                    runCatching { t.join(TUN2SOCKS_JOIN_MS) }
+                    if (t.isAlive) Log.w(TAG, "tun2socks thread did not exit in ${TUN2SOCKS_JOIN_MS}ms; closing TUN anyway")
                 }
-                runCatching { vpnInterface?.close() }
             } catch (t: Throwable) {
                 Log.e(TAG, "stopVpn failed", t)
             } finally {
+                // Always release the TUN, even if tun2socks is stuck: otherwise the device stays
+                // in a VPN that blackholes all traffic. The process is killed after the service ends.
+                runCatching { vpnInterface?.close() }
                 mainHandler.post {
                     vpnInterface = null
                     tunThread = null
@@ -839,9 +892,16 @@ class OlcRtcVpnService : VpnService() {
                     primaryNetwork = null
                     waitingForNetwork = false
                     phase = PHASE_IDLE
-                    stopInProgress = false
+                    stopping.set(false)
                     sendStatus(MSG_VPN_STOPPED, reason)
-                    if (stopService) stopSelfSafely()
+                    val next = pendingStart
+                    pendingStart = null
+                    if (next != null) {
+                        Log.d(TAG, "Running deferred START for ${next.name}")
+                        onStartVpn(next)
+                    } else if (stopService) {
+                        stopSelfSafely(stopStartId)
+                    }
                 }
             }
         }
@@ -852,9 +912,14 @@ class OlcRtcVpnService : VpnService() {
         }
     }
 
-    private fun stopSelfSafely() {
+    /** Stops only if no start newer than [startId] arrived meanwhile (it would be killed otherwise). */
+    private fun stopSelfSafely(startId: Int) {
+        if (startId != lastStartId) {
+            Log.d(TAG, "Newer start ($lastStartId > $startId) arrived — keeping the service")
+            return
+        }
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
-        stopSelf()
+        stopSelf(startId)
     }
 
     // ───────────────────────────── helpers ─────────────────────────────
