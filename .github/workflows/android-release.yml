@@ -72,7 +72,8 @@ jobs:
         if: ${{ github.event_name != 'pull_request' || vars.FORCE_GOMOBILE == 'true' }}
         uses: actions/setup-go@v6
         with:
-          go-version: 'stable'
+          # Pinned so rebuilds of the same commit produce the same libgojni.so.
+          go-version: '1.27.4'
           cache-dependency-path: olcrtc-src/go.sum
 
       - name: Checkout olcrtc source
@@ -92,7 +93,10 @@ jobs:
         run: |
           export ANDROID_NDK_ROOT="${ANDROID_NDK_HOME}"
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-          go install golang.org/x/mobile/cmd/gomobile@latest
+          # Pinned: gomobile and gobind must match each other and the committed olcrtc-classes.jar.
+          GOMOBILE_VERSION=v0.0.0-20261202152028-1141fba19917
+          go install golang.org/x/mobile/cmd/gomobile@${GOMOBILE_VERSION}
+          go install golang.org/x/mobile/cmd/gobind@${GOMOBILE_VERSION}
           gomobile init
 
       - name: Build olcrtc AAR from source
@@ -125,6 +129,34 @@ jobs:
           done
           echo "Updated AAR artifacts from gomobile build"
 
+      - name: Upload olcrtc AAR
+        if: ${{ github.event_name != 'pull_request' || vars.FORCE_GOMOBILE == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: olcrtc-aar
+          path: /tmp/olcrtc.aar
+          if-no-files-found: error
+
+      - name: Verify native library architectures
+        shell: bash
+        run: |
+          set -euo pipefail
+          # ELF e_machine (offset 18): 0xb7 = AArch64, 0x3e = x86-64
+          declare -A expected=([arm64-v8a]=b7 [x86_64]=3e)
+          status=0
+          for abi in "${!expected[@]}"; do
+            for so in olcrtc/src/main/jniLibs/$abi/*.so; do
+              machine=$(od -A n -t x1 -j 18 -N 1 "$so" | tr -d ' ')
+              if [ "$machine" != "${expected[$abi]}" ]; then
+                echo "::error::$so has ELF machine 0x$machine, expected 0x${expected[$abi]} for $abi"
+                status=1
+              else
+                echo "OK $so"
+              fi
+            done
+          done
+          exit $status
+
       - name: Make Gradle wrapper executable
         shell: bash
         run: chmod +x ./gradlew
@@ -152,6 +184,10 @@ jobs:
           echo "ANDROID_KEYSTORE_PASSWORD=${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" >> "$GITHUB_ENV"
           echo "ANDROID_KEY_ALIAS=${{ secrets.ANDROID_KEY_ALIAS }}" >> "$GITHUB_ENV"
           echo "ANDROID_KEY_PASSWORD=${{ secrets.ANDROID_KEY_PASSWORD }}" >> "$GITHUB_ENV"
+
+      - name: Run OlcRTC unit tests
+        shell: bash
+        run: ./gradlew --no-daemon :olcrtc:testDebugUnitTest
 
       - name: Build release APK (signed via Gradle when keystore available)
         shell: bash

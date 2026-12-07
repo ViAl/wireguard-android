@@ -10,9 +10,18 @@ import kotlinx.coroutines.sync.withLock
 import kotlin.coroutines.cancellation.CancellationException
 
 enum class OlcRtcConnectionState {
-    DISCONNECTED, CONNECTING, LOCAL_READY, VERIFYING_REMOTE, CONNECTED, DISCONNECTING, ERROR
+    DISCONNECTED, CONNECTING, LOCAL_READY, VERIFYING_REMOTE, CONNECTED, RECONNECTING, DISCONNECTING, ERROR;
+
+    /** A tunnel exists (or is being built) and holds the VPN slot. */
+    val isActive: Boolean get() = this != DISCONNECTED && this != ERROR
+
+    val isStarting: Boolean get() = this == CONNECTING || this == LOCAL_READY || this == VERIFYING_REMOTE
 }
 
+/**
+ * Main-process facade for the OlcRTC tunnel. The tunnel itself lives in [OlcRtcVpnService]
+ * (`:olcrtc` process), which reconnects on its own; this object mirrors its state for the UI.
+ */
 object OlcRtcManager {
     private val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mutex = Mutex()
@@ -26,7 +35,6 @@ object OlcRtcManager {
     private var transport: OlcRtcTransport? = null
     private var config: OlcRtcConfig? = null
     private var connectJob: Job? = null
-    private var watchdogJob: Job? = null
 
     private val _vpnStatus = MutableStateFlow<VpnStatusEvent?>(null)
     /** Observes lifecycle events from [OlcRtcVpnService]. */
@@ -36,80 +44,63 @@ object OlcRtcManager {
     val connectionState: StateFlow<OlcRtcConnectionState> = _connectionState.asStateFlow()
 
     private val _currentTunnelName = MutableStateFlow<String?>(null)
+    /** Name of the tunnel that is active, starting, or last failed (so the UI can show the error). */
     val currentTunnelName: StateFlow<String?> = _currentTunnelName.asStateFlow()
 
     private val _errorReason = MutableStateFlow<String?>(null)
+    /** Error text in ERROR state, or the reconnect reason in RECONNECTING state. */
     val errorReason: StateFlow<String?> = _errorReason.asStateFlow()
 
     /**
      * Start connecting asynchronously. Non-blocking — returns immediately.
      * The connection state is tracked via [connectionState] flow.
      *
-     * Guards against duplicate connects:
-     * - If CONNECTING, ignores the request (prevents duplicate Go start)
-     * - If CONNECTED with the same config name, ignores (already connected to this tunnel)
-     * - If CONNECTED with different config, allows restart (serialized stop-then-start)
+     * - While a connect is in progress, further requests are ignored.
+     * - If already connected to the same tunnel, the request is ignored.
+     * - Otherwise the current tunnel (if any) is stopped first, then the new one starts.
      */
     fun connect(appContext: Context, cfg: OlcRtcConfig) {
         val currentState = _connectionState.value
-        val currentConfig = config
-
-        // Guard: don't restart while connecting to the same tunnel
-        if (currentState == OlcRtcConnectionState.CONNECTING) {
-            android.util.Log.d("OlcRtcManager", "connect ignored: already CONNECTING to ${cfg.name}")
+        if (currentState.isStarting) {
+            android.util.Log.d("OlcRtcManager", "connect ignored: already connecting (${_currentTunnelName.value})")
+            return
+        }
+        if ((currentState == OlcRtcConnectionState.CONNECTED || currentState == OlcRtcConnectionState.RECONNECTING) &&
+            _currentTunnelName.value == cfg.name
+        ) {
+            android.util.Log.d("OlcRtcManager", "connect ignored: ${cfg.name} is already up")
             return
         }
 
-        // Guard: already connected to this exact tunnel, ignore
-        if (currentState == OlcRtcConnectionState.CONNECTED && currentConfig?.name == cfg.name) {
-            android.util.Log.d("OlcRtcManager", "connect ignored: already CONNECTED to ${cfg.name}")
-            return
-        }
+        // Mark CONNECTING synchronously so rapid taps are ignored before the job runs.
+        _connectionState.value = OlcRtcConnectionState.CONNECTING
+        _currentTunnelName.value = cfg.name
+        _errorReason.value = null
 
-        // For a CONNECTED→different-config restart, do NOT cancel the running
-        // connectJob.  The previous job may be mid-native-startup (Mobile.waitReady)
-        // and cancelling it would leave the Go runtime in an inconsistent state.
-        // Instead, the mutex serialization ensures clean stop-then-start:
-        //   - the new job waits for the mutex
-        //   - connectInternal calls cleanupOldTransport() which stops the transport
-        // For DISCONNECTED/ERROR, normal cancel is safe and desired.
-        if (currentState != OlcRtcConnectionState.CONNECTED) {
-            connectJob?.cancel()
-        } else {
-            android.util.Log.d("OlcRtcManager",
-                "restarting from CONNECTED (${currentConfig?.name} → ${cfg.name}), skipping cancel")
-        }
-
+        val previous = connectJob
         connectJob = managerScope.launch {
+            previous?.cancelAndJoin()
             mutex.withLock {
-                connectInternal(appContext.applicationContext, cfg)
+                connectInternal(appContext.applicationContext ?: appContext, cfg)
             }
         }
     }
 
     /**
-     * Stop only the old transport without touching public state (connectionState, tunnelName).
-     * Prevents state reset in the middle of a connect sequence.
+     * Stop only the transport without touching public state (connectionState, tunnelName).
      */
     private suspend fun cleanupOldTransport() {
-        watchdogJob?.cancel()
-        transport?.stop()
+        val t = transport
         transport = null
         config = null
+        t?.stop()
     }
 
     private suspend fun connectInternal(appContext: Context, cfg: OlcRtcConfig) {
-        // Defense-in-depth: check again inside mutex
-        if (_connectionState.value == OlcRtcConnectionState.CONNECTING) {
-            android.util.Log.w("OlcRtcManager", "connectInternal: already CONNECTING, ignoring")
-            return
-        }
         android.util.Log.d("OlcRtcManager", "connectInternal begin: ${cfg.name}")
         _connectionState.value = OlcRtcConnectionState.CONNECTING
         _currentTunnelName.value = cfg.name
-
-        // Track whether the e2e probe failed (Phase 3: keep tunnel alive for diagnostics)
-        var probeFailed = false
+        _errorReason.value = null
 
         try {
             // Let host app stop WireGuard tunnels before we claim the TUN
@@ -121,54 +112,70 @@ object OlcRtcManager {
             config = cfg
             val newTransport = OlcRtcTransport(appContext)
             transport = newTransport
-            newTransport.startAndWait(cfg) {
-                // This callback fires when VpnService reports a status event
-                _vpnStatus.value = it
-                when (it) {
-                    VpnStatusEvent.TUN2SOCKS_STARTED -> {
-                        _connectionState.value = OlcRtcConnectionState.LOCAL_READY
-                        android.util.Log.d("OlcRtcManager", "LOCAL_READY: TUN + tun2socks up, verifying remote...")
-                    }
-                    VpnStatusEvent.PROBE_STARTED -> {
-                        _connectionState.value = OlcRtcConnectionState.VERIFYING_REMOTE
-                        android.util.Log.d("OlcRtcManager", "VERIFYING_REMOTE: e2e probe in progress")
-                    }
-                    VpnStatusEvent.PROBE_FAILURE -> {
-                        probeFailed = true
-                        android.util.Log.w("OlcRtcManager", "Remote stream probe failed, keeping LOCAL_READY for diagnostics")
-                        _connectionState.value = OlcRtcConnectionState.LOCAL_READY
-                        _errorReason.value = "Remote stream failed, local tunnel ready"
-                    }
-                    else -> { /* no state change for other events */ }
-                }
+            newTransport.startAndWait(cfg) { event, reason ->
+                if (transport === newTransport) onTransportEvent(event, reason)
             }
 
-            if (probeFailed) {
-                // Probe failed but tunnel is still alive — stay in LOCAL_READY for diagnostics
-                android.util.Log.d("OlcRtcManager", "startAndWait returned after probe failure, keeping tunnel alive")
-            } else {
-                // Full data path confirmed
-                _errorReason.value = null
-                _connectionState.value = OlcRtcConnectionState.CONNECTED
-                startWatchdog(appContext)
-            }
+            _errorReason.value = null
+            _connectionState.value = OlcRtcConnectionState.CONNECTED
+            android.util.Log.d("OlcRtcManager", "CONNECTED: ${cfg.name}")
         } catch (e: CancellationException) {
             android.util.Log.d("OlcRtcManager", "connectInternal cancelled, cleaning up")
-            // transport should already be cleaned up by startAndWait's cancellation handler
-            // But double-check in case cancellation happened before transport was set up
-            if (transport != null) {
-                cleanupOldTransport()
-            }
+            withContext(NonCancellable) { cleanupOldTransport() }
             _connectionState.value = OlcRtcConnectionState.DISCONNECTED
             _currentTunnelName.value = null
             throw e
         } catch (e: Throwable) {
-            android.util.Log.e("OlcRtcManager", "connectInternal failed", e)
+            android.util.Log.e("OlcRtcManager", "connectInternal failed: ${e.message}")
             cleanupOldTransport()
-            // Set ERROR with reason — so UI shows the failure
             _errorReason.value = e.message ?: "Connection failed"
             _connectionState.value = OlcRtcConnectionState.ERROR
-            _currentTunnelName.value = cfg.name  // keep the tunnel name so user knows which one failed
+            _currentTunnelName.value = cfg.name  // keep the tunnel name so the UI shows which one failed
+        }
+    }
+
+    /** Runtime events from the service (main thread). */
+    private fun onTransportEvent(event: VpnStatusEvent, reason: String?) {
+        _vpnStatus.value = event
+        val state = _connectionState.value
+        when (event) {
+            VpnStatusEvent.TUN2SOCKS_STARTED ->
+                if (state == OlcRtcConnectionState.CONNECTING) _connectionState.value = OlcRtcConnectionState.LOCAL_READY
+            VpnStatusEvent.PROBE_STARTED ->
+                if (state.isStarting) _connectionState.value = OlcRtcConnectionState.VERIFYING_REMOTE
+            VpnStatusEvent.RECONNECTING ->
+                if (state == OlcRtcConnectionState.CONNECTED || state == OlcRtcConnectionState.RECONNECTING) {
+                    _errorReason.value = reason
+                    _connectionState.value = OlcRtcConnectionState.RECONNECTING
+                }
+            VpnStatusEvent.RECONNECTED, VpnStatusEvent.PROBE_SUCCESS ->
+                if (state == OlcRtcConnectionState.RECONNECTING) {
+                    _errorReason.value = null
+                    _connectionState.value = OlcRtcConnectionState.CONNECTED
+                }
+            VpnStatusEvent.VPN_STOPPED, VpnStatusEvent.PROCESS_DIED ->
+                // During startup, startAndWait() reports failures itself.
+                if (state == OlcRtcConnectionState.CONNECTED || state == OlcRtcConnectionState.RECONNECTING) {
+                    onTunnelEndedUnexpectedly(reason)
+                }
+            else -> Unit
+        }
+    }
+
+    private fun onTunnelEndedUnexpectedly(reason: String?) {
+        android.util.Log.w("OlcRtcManager", "Tunnel ended: ${reason ?: "stopped by user"}")
+        val t = transport
+        transport = null
+        config = null
+        t?.release()
+        if (reason == null) {
+            // Stopped from the notification: a normal disconnect.
+            _errorReason.value = null
+            _connectionState.value = OlcRtcConnectionState.DISCONNECTED
+            _currentTunnelName.value = null
+        } else {
+            _errorReason.value = reason
+            _connectionState.value = OlcRtcConnectionState.ERROR
         }
     }
 
@@ -185,8 +192,8 @@ object OlcRtcManager {
 
     fun disconnect() {
         connectJob?.cancel()
+        if (_connectionState.value == OlcRtcConnectionState.DISCONNECTED && transport == null) return
         // Set DISCONNECTING immediately so UI shows "Disconnecting…" during cleanup.
-        // currentTunnelName stays visible until cleanup completes.
         _connectionState.value = OlcRtcConnectionState.DISCONNECTING
         managerScope.launch {
             mutex.withLock {
@@ -195,33 +202,50 @@ object OlcRtcManager {
         }
     }
 
-    fun getConfig(): OlcRtcConfig? = config
-
     /**
-     * Restart the current tunnel without recursive connect calls.
-     * Called by watchdog or external trigger when a transient error is detected.
+     * Disconnect and suspend until the OlcRTC VPN interface is gone. Used before
+     * bringing up a WireGuard tunnel, which needs the VPN slot.
      */
-    private fun restart(appContext: Context) {
-        val cfg = config ?: return
-        android.util.Log.d("OlcRtcManager", "restarting tunnel ${cfg.name}")
-        connect(appContext, cfg)
+    suspend fun disconnectAndWait() {
+        if (!_connectionState.value.isActive && transport == null) return
+        connectJob?.cancelAndJoin()
+        withContext(Dispatchers.Main.immediate) {
+            _connectionState.value = OlcRtcConnectionState.DISCONNECTING
+        }
+        mutex.withLock { disconnectInternal() }
     }
 
-    private fun startWatchdog(appContext: Context) {
-        watchdogJob?.cancel()
-        watchdogJob = managerScope.launch {
-            while (isActive) {
-                delay(30_000L)
-                val t = transport
-                val currentState = _connectionState.value
-                if (t?.isRunning() != true && (currentState == OlcRtcConnectionState.CONNECTED || currentState == OlcRtcConnectionState.LOCAL_READY)) {
-                    android.util.Log.w("OlcRtcManager", "Watchdog: transport lost, restarting...")
-                    _errorReason.value = "Transport lost unexpectedly"
-                    _connectionState.value = OlcRtcConnectionState.ERROR
-                    // Use restart() instead of calling connect() directly to avoid recursive connect
-                    restart(appContext)
+    /**
+     * Re-attach to a tunnel that is still running in the `:olcrtc` process after the
+     * main process was restarted. Safe to call at app start.
+     */
+    fun attachToRunningService(appContext: Context) {
+        managerScope.launch {
+            mutex.withLock {
+                if (transport != null || _connectionState.value != OlcRtcConnectionState.DISCONNECTED) return@withLock
+                val t = OlcRtcTransport(appContext.applicationContext ?: appContext)
+                transport = t
+                val snapshot = try {
+                    t.attach { event, reason -> if (transport === t) onTransportEvent(event, reason) }
+                } catch (e: Exception) {
+                    android.util.Log.w("OlcRtcManager", "attach failed", e)
+                    null
+                }
+                if (snapshot == null) {
+                    if (transport === t) transport = null
+                    return@withLock
+                }
+                android.util.Log.d("OlcRtcManager", "Attached to running OlcRTC '${snapshot.tunnelName}' phase=${snapshot.phase}")
+                _currentTunnelName.value = snapshot.tunnelName
+                _connectionState.value = when (snapshot.phase) {
+                    OlcRtcVpnService.PHASE_RECONNECTING -> OlcRtcConnectionState.RECONNECTING
+                    // Mid-startup: the remaining startup events are handled as runtime events.
+                    OlcRtcVpnService.PHASE_STARTING, OlcRtcVpnService.PHASE_VERIFYING -> OlcRtcConnectionState.RECONNECTING
+                    else -> OlcRtcConnectionState.CONNECTED
                 }
             }
         }
     }
+
+    fun getConfig(): OlcRtcConfig? = config
 }

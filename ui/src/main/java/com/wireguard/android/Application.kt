@@ -169,6 +169,8 @@ class Application : android.app.Application() {
                 }
             }
         }
+        // The :olcrtc process may still be running a tunnel if this process was restarted.
+        OlcRtcManager.attachToRunningService(applicationContext)
         jailComponent = JailComponent(applicationContext, coroutineScope, tunnelManager)
 
         // Auto-detect ADB/NFC provisioning: if the app is already a profile owner

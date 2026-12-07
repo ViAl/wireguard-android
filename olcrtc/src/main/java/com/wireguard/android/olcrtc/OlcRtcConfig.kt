@@ -27,7 +27,11 @@ data class OlcRtcConfig(
     val appRoutingMode: AppRoutingMode = AppRoutingMode.ALL_APPS,
     /** Route all IPv4 traffic through the tunnel (default true for MVP) */
     val routeAllIpv4: Boolean = true,
-    /** Route all IPv6 traffic through the tunnel (default false for MVP — IPv4-only) */
+    /**
+     * Kept for stored-config compatibility. IPv6 is now always captured by the TUN
+     * (see [OlcRtcTunnelSpec.TUN_IPV6]) so it can never leak around the tunnel;
+     * the olcrtc server cannot carry IPv6, so apps fall back to IPv4.
+     */
     val routeAllIpv6: Boolean = false
 ) {
     companion object {

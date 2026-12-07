@@ -15,6 +15,7 @@ import org.mockito.kotlin.*
  *
  * @see OlcRtcManagerStateTest for basic state enum tests
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class OlcRtcManagerConnectTest {
 
     private val testDispatcher = StandardTestDispatcher()
@@ -47,13 +48,15 @@ class OlcRtcManagerConnectTest {
 
         // Reset manager state
         OlcRtcManager.disconnect()
-        testDispatcher.advanceUntilIdle()
+        testDispatcher.scheduler.advanceUntilIdle()
     }
 
     @After
     fun cleanup() {
-        Dispatchers.resetMain()
+        // Disconnect while the test Main dispatcher is still installed.
         OlcRtcManager.disconnect()
+        testDispatcher.scheduler.advanceUntilIdle()
+        Dispatchers.resetMain()
     }
 
     // ──────────────────────────────────────────────
@@ -177,7 +180,7 @@ class OlcRtcManagerConnectTest {
         )
 
         OlcRtcManager.disconnect()
-        testDispatcher.advanceUntilIdle()
+        testDispatcher.scheduler.advanceUntilIdle()
 
         assertEquals(
             OlcRtcConnectionState.DISCONNECTED,
@@ -201,7 +204,7 @@ class OlcRtcManagerConnectTest {
 
         // Disconnect
         OlcRtcManager.disconnect()
-        testDispatcher.advanceUntilIdle()
+        testDispatcher.scheduler.advanceUntilIdle()
         assertEquals(
             OlcRtcConnectionState.DISCONNECTED,
             OlcRtcManager.connectionState.value
@@ -274,7 +277,7 @@ class OlcRtcManagerConnectTest {
     fun `tunnel name is null after disconnect`() = testScope.runTest {
         OlcRtcManager.connect(mockContext, sampleConfig)
         OlcRtcManager.disconnect()
-        testDispatcher.advanceUntilIdle()
+        testDispatcher.scheduler.advanceUntilIdle()
         assertNull(OlcRtcManager.currentTunnelName.value)
     }
 
@@ -293,7 +296,7 @@ class OlcRtcManagerConnectTest {
             )
 
             OlcRtcManager.disconnect()
-            testDispatcher.advanceUntilIdle()
+            testDispatcher.scheduler.advanceUntilIdle()
             assertEquals(
                 OlcRtcConnectionState.DISCONNECTED,
                 OlcRtcManager.connectionState.value
@@ -356,7 +359,7 @@ class OlcRtcManagerConnectTest {
         )
 
         // After coroutine completes, state is DISCONNECTED
-        testDispatcher.advanceUntilIdle()
+        testDispatcher.scheduler.advanceUntilIdle()
         assertEquals(
             OlcRtcConnectionState.DISCONNECTED,
             OlcRtcManager.connectionState.value
@@ -380,7 +383,7 @@ class OlcRtcManagerConnectTest {
         // runs cleanup again. This should be safe.
         OlcRtcManager.disconnect()
 
-        testDispatcher.advanceUntilIdle()
+        testDispatcher.scheduler.advanceUntilIdle()
         assertEquals(
             OlcRtcConnectionState.DISCONNECTED,
             OlcRtcManager.connectionState.value
@@ -402,8 +405,7 @@ class OlcRtcManagerConnectTest {
     }
 
     @Test
-    fun `connect from DISCONNECTING resets state`() = testScope.runTest {
-        // Set DISCONNECTING first
+    fun `connect from DISCONNECTING starts a new connect`() = testScope.runTest {
         OlcRtcManager.connect(mockContext, sampleConfig)
         OlcRtcManager.disconnect()
         assertEquals(
@@ -411,18 +413,62 @@ class OlcRtcManagerConnectTest {
             OlcRtcManager.connectionState.value
         )
 
-        // Now try to connect (state is DISCONNECTING, not DISCONNECTED or ERROR)
-        // The guard in connect() doesn't check DISCONNECTING, so it will proceed
+        // DISCONNECTING is not a "connect in progress" state, so a new connect is accepted.
         OlcRtcManager.connect(mockContext, sampleConfig)
-
-        // connect() calls connectJob?.cancel() and launches new job
-        // The coroutine will wait for mutex before running connectInternal
-        // which checks CONNECTING guard again inside mutex
-        testDispatcher.advanceUntilIdle()
         assertEquals(
             OlcRtcConnectionState.CONNECTING,
             OlcRtcManager.connectionState.value
         )
+    }
+
+    // ──────────────────────────────────────────────
+    // Regression: a failed start must end in ERROR, never CONNECTED
+    // ──────────────────────────────────────────────
+
+    @Test
+    fun `startup failure ends in ERROR with reason, not CONNECTED`() = testScope.runTest {
+        // There is no VpnService in a unit test, so the service never reports ready.
+        OlcRtcManager.connect(mockContext, sampleConfig)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(OlcRtcConnectionState.ERROR, OlcRtcManager.connectionState.value)
+        assertEquals(sampleConfig.name, OlcRtcManager.currentTunnelName.value)
+        val reason = OlcRtcManager.errorReason.value
+        assertNotNull(reason)
+        assertTrue(reason!!, reason.contains("did not start"))
+    }
+
+    @Test
+    fun `connect after a failed start is accepted`() = testScope.runTest {
+        OlcRtcManager.connect(mockContext, sampleConfig)
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(OlcRtcConnectionState.ERROR, OlcRtcManager.connectionState.value)
+
+        OlcRtcManager.connect(mockContext, otherConfig)
+        assertEquals(OlcRtcConnectionState.CONNECTING, OlcRtcManager.connectionState.value)
+        assertEquals(otherConfig.name, OlcRtcManager.currentTunnelName.value)
+        assertNull(OlcRtcManager.errorReason.value)
+    }
+
+    @Test
+    fun `disconnectAndWait from ERROR returns immediately`() = testScope.runTest {
+        OlcRtcManager.connect(mockContext, sampleConfig)
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(OlcRtcConnectionState.ERROR, OlcRtcManager.connectionState.value)
+
+        OlcRtcManager.disconnectAndWait()
+        // ERROR means the VPN is already down; the error stays visible.
+        assertEquals(OlcRtcConnectionState.ERROR, OlcRtcManager.connectionState.value)
+    }
+
+    @Test
+    fun `state helpers classify states`() {
+        assertTrue(OlcRtcConnectionState.CONNECTING.isStarting)
+        assertTrue(OlcRtcConnectionState.VERIFYING_REMOTE.isStarting)
+        assertFalse(OlcRtcConnectionState.RECONNECTING.isStarting)
+        assertTrue(OlcRtcConnectionState.RECONNECTING.isActive)
+        assertFalse(OlcRtcConnectionState.ERROR.isActive)
+        assertFalse(OlcRtcConnectionState.DISCONNECTED.isActive)
     }
 
     @Test

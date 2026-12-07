@@ -19,6 +19,7 @@ import android.widget.LinearLayout.HORIZONTAL
 import androidx.lifecycle.lifecycleScope
 import com.wireguard.android.olcrtc.*
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
 class OlcRtcListFragment : Fragment() {
@@ -47,7 +48,11 @@ class OlcRtcListFragment : Fragment() {
         configStore = OlcRtcConfigStore(requireContext())
 
         lifecycleScope.launch {
-            OlcRtcManager.connectionState.collectLatest { refreshList() }
+            combine(
+                OlcRtcManager.connectionState,
+                OlcRtcManager.currentTunnelName,
+                OlcRtcManager.errorReason,
+            ) { _, _, _ -> Unit }.collectLatest { refreshList() }
         }
 
         view.findViewById<Button>(com.wireguard.android.olcrtc.R.id.olcrtc_add_button)?.setOnClickListener {
@@ -79,7 +84,7 @@ class OlcRtcListFragment : Fragment() {
 
     private fun createConfigRow(config: OlcRtcConfig): View {
         val ctx = requireContext()
-        val isActive = OlcRtcManager.getConfig()?.name == config.name
+        val isActive = OlcRtcManager.currentTunnelName.value == config.name
         val state = OlcRtcManager.connectionState.value
 
         val row = LinearLayout(ctx).apply {
@@ -96,23 +101,25 @@ class OlcRtcListFragment : Fragment() {
         })
         topRow.addView(TextView(ctx).apply {
             textSize = 12f
+            val reason = OlcRtcManager.errorReason.value
             text = when {
-                isActive && state == OlcRtcConnectionState.CONNECTED -> "● Connected"
-                isActive && state == OlcRtcConnectionState.LOCAL_READY -> "◌ Connected locally, verifying remote..."
-                isActive && state == OlcRtcConnectionState.VERIFYING_REMOTE -> "◌ Verifying remote connection..."
-                isActive && state == OlcRtcConnectionState.CONNECTING -> "◌ Connecting..."
-                isActive && state == OlcRtcConnectionState.DISCONNECTING -> "◌ Disconnecting..."
-                isActive && state == OlcRtcConnectionState.ERROR -> {
-                    val reason = OlcRtcManager.errorReason.value
-                    if (reason != null) "● Error: $reason" else "● Error"
-                }
+                !isActive -> "○ Disconnected"
+                state == OlcRtcConnectionState.CONNECTED -> "● Connected"
+                state == OlcRtcConnectionState.RECONNECTING ->
+                    if (reason != null) "◌ Reconnecting: $reason" else "◌ Reconnecting..."
+                state == OlcRtcConnectionState.LOCAL_READY -> "◌ Tunnel up, checking server..."
+                state == OlcRtcConnectionState.VERIFYING_REMOTE -> "◌ Checking server..."
+                state == OlcRtcConnectionState.CONNECTING -> "◌ Connecting..."
+                state == OlcRtcConnectionState.DISCONNECTING -> "◌ Disconnecting..."
+                state == OlcRtcConnectionState.ERROR -> if (reason != null) "● Error: $reason" else "● Error"
                 else -> "○ Disconnected"
             }
             setTextColor(when {
-                isActive && state == OlcRtcConnectionState.CONNECTED -> 0xFF4CAF50.toInt()
-                isActive && (state == OlcRtcConnectionState.LOCAL_READY || state == OlcRtcConnectionState.VERIFYING_REMOTE) -> 0xFF2196F3.toInt()
-                isActive && (state == OlcRtcConnectionState.CONNECTING || state == OlcRtcConnectionState.DISCONNECTING) -> 0xFFFF9800.toInt()
-                isActive && state == OlcRtcConnectionState.ERROR -> 0xFFF44336.toInt()
+                !isActive -> 0xFF9E9E9E.toInt()
+                state == OlcRtcConnectionState.CONNECTED -> 0xFF4CAF50.toInt()
+                state.isStarting -> 0xFF2196F3.toInt()
+                state == OlcRtcConnectionState.RECONNECTING || state == OlcRtcConnectionState.DISCONNECTING -> 0xFFFF9800.toInt()
+                state == OlcRtcConnectionState.ERROR -> 0xFFF44336.toInt()
                 else -> 0xFF9E9E9E.toInt()
             })
         })
@@ -127,37 +134,26 @@ class OlcRtcListFragment : Fragment() {
 
         // Room + client summary
         row.addView(TextView(ctx).apply {
-            text = "Room: ${config.roomId} · Client: ${config.clientId}"
+            text = "Room: ${OlcRtcTunnelSpec.redact(config.roomId)} · Client: ${config.clientId}"
             textSize = 11f
             setTextColor(0xFF888888.toInt())
         })
 
         // Buttons
         val btnRow = LinearLayout(ctx).apply { orientation = HORIZONTAL }
+        val tunnelHeld = isActive && state.isActive
         btnRow.addView(Button(ctx).apply {
             when {
-                isActive && state == OlcRtcConnectionState.CONNECTING -> {
-                    text = "Connecting..."
-                    isEnabled = false
-                }
-                isActive && state == OlcRtcConnectionState.LOCAL_READY -> {
-                    text = "Connecting..."
-                    isEnabled = false
-                }
-                isActive && state == OlcRtcConnectionState.VERIFYING_REMOTE -> {
-                    text = "Verifying..."
-                    isEnabled = false
-                }
-                isActive && state == OlcRtcConnectionState.DISCONNECTING -> {
+                tunnelHeld && state == OlcRtcConnectionState.DISCONNECTING -> {
                     text = "Disconnecting..."
                     isEnabled = false
                 }
-                isActive && state == OlcRtcConnectionState.CONNECTED -> {
-                    text = "Disconnect"
+                tunnelHeld && state.isStarting -> {
+                    text = "Cancel"
                     isEnabled = true
                 }
-                isActive && state == OlcRtcConnectionState.ERROR -> {
-                    text = "Connect"
+                tunnelHeld -> {
+                    text = "Disconnect"
                     isEnabled = true
                 }
                 else -> {
@@ -166,10 +162,9 @@ class OlcRtcListFragment : Fragment() {
                 }
             }
             setOnClickListener {
-                if (isActive && state == OlcRtcConnectionState.CONNECTED) {
+                if (tunnelHeld) {
                     OlcRtcManager.disconnect()
                 } else {
-                    // Warn about WireGuard
                     Toast.makeText(ctx, "OlcRTC will stop active WireGuard tunnel", Toast.LENGTH_LONG).show()
                     val intent = android.net.VpnService.prepare(requireContext())
                     if (intent != null) {
@@ -185,7 +180,7 @@ class OlcRtcListFragment : Fragment() {
         btnRow.addView(Button(ctx).apply {
             text = "Delete"
             setOnClickListener {
-                OlcRtcManager.disconnect()
+                if (isActive) OlcRtcManager.disconnect()
                 configStore?.delete(config.name)
                 refreshList()
             }

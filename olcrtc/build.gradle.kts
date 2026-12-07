@@ -75,6 +75,18 @@ tasks.register("verifyOlcrtcBinaries") {
                 allMatch = false
             }
         }
+        // ELF e_machine must match the ABI directory (a copied arm64 blob under x86_64 once slipped in).
+        val expectedMachine = mapOf("arm64-v8a" to 0xB7, "x86_64" to 0x3E)
+        expectedMachine.forEach { (abi, machine) ->
+            File(baseDir, "src/main/jniLibs/$abi").listFiles { f -> f.name.endsWith(".so") }?.forEach { so ->
+                val header = so.inputStream().use { it.readNBytes(20) }
+                val actual = if (header.size >= 20) header[18].toInt() and 0xFF else -1
+                if (actual != machine) {
+                    logger.warn("WRONG ARCH: ${so.relativeTo(baseDir)} has e_machine=0x${actual.toString(16)}, expected 0x${machine.toString(16)}")
+                    allMatch = false
+                }
+            }
+        }
         if (allMatch) {
             logger.lifecycle("All binary checksums match.")
         } else {

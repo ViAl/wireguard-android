@@ -1,142 +1,127 @@
 package com.wireguard.android.olcrtc
 
-import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
 import android.os.Message
 import android.os.Messenger
 import android.os.ParcelFileDescriptor
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.IntentCompat
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlinx.coroutines.CompletableDeferred
 import mobile.LogWriter
 import mobile.Mobile
 import mobile.SocketProtector
 
+/**
+ * VPN service for OlcRTC. Runs in the separate `:olcrtc` process so that the
+ * gomobile Go runtime (libgojni.so) never shares a process with WireGuard's
+ * libwg-go.so.
+ *
+ * This process is the source of truth for the tunnel. It reports progress and
+ * runtime changes to [OlcRtcTransport] in the main process over [Messenger]:
+ *
+ *  startup:  SERVICE_READY → GO_WAIT_READY_DONE → TUN_ESTABLISHED → TUN2SOCKS_STARTED
+ *            → PROBE_START → PROBE_SUCCESS | PROBE_FAILURE
+ *  runtime:  RECONNECTING / RECONNECTED (Go session restarted, TUN kept up so nothing leaks)
+ *  end:      VPN_STOPPED (always sent once the service has torn everything down;
+ *            carries an "error" string when the stop was not requested by the user)
+ */
 class OlcRtcVpnService : VpnService() {
 
+    // ── Tunnel state (main thread unless noted) ──
     private var vpnInterface: ParcelFileDescriptor? = null
-    private var isRunning = false
-    private var initPhase = false  // true during ACTION_PREPARE phase (before TUN established)
+    @Volatile private var isRunning = false          // TUN established
+    @Volatile private var initPhase = false          // between PREPARE and teardown
+    @Volatile private var stopInProgress = false
+    @Volatile private var phase = PHASE_IDLE
+    @Volatile private var currentConfig: OlcRtcConfig? = null
+    @Volatile private var selfRoutedThroughVpn = true
+    @Volatile private var tunSession = 0L
 
-    /**
-     * Flag to prevent concurrent calls to [stopVpn] from ACTION_STOP (async, stopExecutor)
-     * and onDestroy (sync, main thread).
-     */
-    @Volatile
-    private var stopInProgress = false
+    // ── tun2socks ──
+    @Volatile private var tunThread: Thread? = null
+    @Volatile private var tunThreadErrored = false
+    @Volatile private var nativeBridgeLoaded = false
+    @Volatile private var tun2socksStarted = false
 
-    @Volatile
-    private var tunThread: Thread? = null
-
-    /** Single-thread executor for non-blocking stopVpn shutdown. */
-    private val stopExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
-
-    /**
-     * Set to true if the tun2socks thread exits with an error before the
-     * 500ms startup delay fires. Used to suppress a false TUN2SOCKS_STARTED.
-     */
-    @Volatile
-    private var tunThreadErrored: Boolean = false
-
-    /** Whether the native tun2socks bridge has been loaded via System.loadLibrary. */
-    @Volatile
-    private var nativeBridgeLoaded = false
-
-    /**
-     * Whether tun2socks has actually started (thread created and running).
-     * Used to guard stopTun2socksNative from crashing when cleanup happens
-     * before tun2socks was ever launched.
-     */
-    @Volatile
-    private var tun2socksStarted = false
-
-    // ── Go client lifecycle fields (moved from OlcRtcTransport for process separation) ──
-
-    /** Dedicated single-thread dispatcher for ALL Mobile.* calls (Task 4). */
-    private val goExecutor = Executors.newSingleThreadExecutor { Thread(it, "OlcRTC-Go").also { it.isDaemon = true } }
-
-    /** Whether the Go OlcRTC client has been started and is running. */
-    @Volatile
-    private var goClientStarted = false
-
-    /**
-     * Set before [Mobile.startWithTransport] to indicate the native Go runtime
-     * may have begun even if [goClientStarted] is not yet true (waitReady phase).
-     * Used by [stopGoClient] to decide whether [Mobile.stop] is needed.
-     */
-    @Volatile
-    private var goClientStarting = false
-
-    /** Tracked by SocketProtector — set to true if any protect(fd) returns false. */
+    // ── Go client ──
+    /** Single thread for Go start/restart so they never overlap. */
+    private val goExecutor = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "OlcRTC-Go").also { it.isDaemon = true }
+    }
+    private val stopExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "OlcRTC-Stop").also { it.isDaemon = true }
+    }
+    @Volatile private var goClientStarted = false
+    @Volatile private var goClientStarting = false
     private val protectFailed = AtomicBoolean(false)
 
-    /** Current step during configureMobileProviders, used by watchdog. */
-    @Volatile
-    private var configureStep = ""
+    // ── Reconnect / health ──
+    private val reconnectLock = Any()
+    private var reconnectInProgress = false            // guarded by reconnectLock
+    private var reconnectFuture: ScheduledFuture<*>? = null
+    private var reconnectAttempt = 0
+    @Volatile private var waitingForNetwork = false
+    @Volatile private var healthThread: Thread? = null
+    @Volatile private var probeSessionId = 0L
 
-    /** Reply Messenger passed by Transport in the main process for IPC status messages. */
-    private var replyMessenger: Messenger? = null
+    // ── Network monitoring ──
+    private val availableNetworks = LinkedHashMap<Network, NetworkCapabilities?>()
+    @Volatile private var primaryNetwork: Network? = null
+    /** True once the first network evaluation after registration has run. */
+    @Volatile private var networkInitialized = false
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val networkSwitchRunnable = Runnable { evaluatePrimaryNetwork(initial = !networkInitialized) }
 
-    /**
-     * Config extracted from ACTION_START intent. Stored so we can reconfigure
-     * Mobile after a soft-reset if needed.
-     */
-    private var currentConfig: OlcRtcConfig? = null
+    // ── IPC ──
+    @Volatile private var replyMessenger: Messenger? = null
 
-    // JNI native declarations — instance methods (not in companion object)
+    /** Messenger handed out to bound clients (death detection + re-attach after main-process restart). */
+    private val controlMessenger = Messenger(Handler(Looper.getMainLooper()) { msg ->
+        when (msg.what) {
+            MSG_REGISTER_CLIENT -> {
+                msg.replyTo?.let { replyMessenger = it }
+                sendSnapshot()
+            }
+            MSG_STOP_REQUEST -> stopVpn(reason = null)
+        }
+        true
+    })
+
+    // JNI (libolcrtc_tun2socks.so)
     private external fun startTun2socksNative(configPath: String, fd: Int): Int
     private external fun stopTun2socksNative()
     private external fun getTun2socksStatsNative(): LongArray
 
     companion object {
-        var currentInstance: OlcRtcVpnService? = null
-
-        /**
-         * Monotonically increasing counter to detect stale [Handler.postDelayed]
-         * callbacks from previous VpnService sessions.
-         */
-        val sessionCounter = java.util.concurrent.atomic.AtomicLong(0)
-
-        /**
-         * Signaled by [onCreate] for deterministic VpnService creation wait.
-         * In the process-separated world, this is local to the :olcrtc process
-         * and is NOT accessible from the main process.
-         */
-        @Volatile
-        var serviceReady: CompletableDeferred<Unit> = CompletableDeferred()
-
-        /**
-         * Set by [OlcRtcTransport] before ACTION_PREPARE, read by [onCreate]
-         * to verify that the service instance that was created matches the
-         * expected prepare session.
-         */
-        @Volatile
-        var expectedServiceReadySession: Long = -1L
-
-        /**
-         * Wait duration before confirming TUN2SOCKS_STARTED.
-         * Prevents premature connected state if tun2socks fails immediately.
-         */
-        private const val TUN2SOCKS_STARTUP_DELAY_MS = 500L
-
-        /** Callback invoked when VPN lifecycle events occur. Set by Transport.
-         *  In process-separated world, this is overridden by Messenger IPC. */
-        @Volatile
-        var onVpnStatus: ((VpnStatusEvent) -> Unit)? = null
+        private const val TAG = "OlcRtcVpnService"
 
         const val ACTION_PREPARE = "com.wireguard.android.olcrtc.PREPARE"
         const val ACTION_START = "com.wireguard.android.olcrtc.START"
         const val ACTION_STOP = "com.wireguard.android.olcrtc.STOP"
 
+        const val EXTRA_REPLY_TO = "reply_to"
         const val EXTRA_CONFIG_NAME = "olcrtc_name"
         const val EXTRA_CONFIG_CARRIER = "olcrtc_carrier"
         const val EXTRA_CONFIG_ROOM = "olcrtc_room"
@@ -145,6 +130,8 @@ class OlcRtcVpnService : VpnService() {
         const val EXTRA_CONFIG_TRANSPORT = "olcrtc_transport"
         const val EXTRA_CONFIG_SOCKS_PORT = "olcrtc_socks_port"
         const val EXTRA_CONFIG_DNS = "olcrtc_dns"
+        const val EXTRA_CONFIG_VP8_FPS = "olcrtc_vp8_fps"
+        const val EXTRA_CONFIG_VP8_BATCH = "olcrtc_vp8_batch"
         const val EXTRA_CONFIG_APP_ROUTING_MODE = "olcrtc_app_routing_mode"
         const val EXTRA_CONFIG_EXCLUDED_APPS = "olcrtc_excluded_apps"
         const val EXTRA_CONFIG_INCLUDED_APPS = "olcrtc_included_apps"
@@ -152,23 +139,26 @@ class OlcRtcVpnService : VpnService() {
         const val EXTRA_CONFIG_ROUTE_ALL_IPV6 = "olcrtc_route_all_ipv6"
         const val EXTRA_CONFIG_SOCKS_USER = "olcrtc_socks_user"
         const val EXTRA_CONFIG_SOCKS_PASS = "olcrtc_socks_pass"
+
         const val NOTIFICATION_CHANNEL_ID = "olcrtc_vpn"
         const val FOREGROUND_SERVICE_ID = 1001
 
-        // ── Messenger IPC message codes (Task 3: process separation) ──
+        // ── Messenger IPC codes: service → main process ──
         const val MSG_SERVICE_READY = 1
         const val MSG_STARTUP_STARTED = 2
         const val MSG_GO_READY = 3
-        const val MSG_TUN_ESTABLISHED = 6
         const val MSG_TUN2SOCKS_STARTED = 4
         const val MSG_TUN2SOCKS_EXITED = 5
+        const val MSG_TUN_ESTABLISHED = 6
         const val MSG_ERROR = 7
         const val MSG_VPN_STOPPED = 8
         const val MSG_PROBE_START = 9
         const val MSG_PROBE_SUCCESS = 10
         const val MSG_PROBE_FAILURE = 11
+        const val MSG_RECONNECTING = 12
+        const val MSG_RECONNECTED = 13
+        const val MSG_STATUS_SNAPSHOT = 14
 
-        // ── Stage-specific startup MSG constants ──
         const val MSG_CONFIGURE_PROVIDERS_BEGIN = 20
         const val MSG_CONFIGURE_PROVIDERS_DONE = 21
         const val MSG_GO_START_BEGIN = 22
@@ -177,320 +167,196 @@ class OlcRtcVpnService : VpnService() {
         const val MSG_GO_WAIT_READY_DONE = 25
         const val MSG_TUN_SETUP_BEGIN = 26
 
-        // ── Task 7: Debug kill-switch ──
-        private const val OLCRTC_SKIP_MOBILE_STOP_ON_STARTUP_FAILURE = false // DEBUG ONLY
+        // ── Messenger IPC codes: main process → service (bound) ──
+        const val MSG_REGISTER_CLIENT = 100
+        const val MSG_STOP_REQUEST = 101
+
+        const val KEY_ERROR = "error"
+        const val KEY_TUNNEL_NAME = "tunnel_name"
+
+        // ── Service phases (MSG_STATUS_SNAPSHOT.arg1) ──
+        const val PHASE_IDLE = 0
+        const val PHASE_STARTING = 1
+        const val PHASE_VERIFYING = 2
+        const val PHASE_CONNECTED = 3
+        const val PHASE_RECONNECTING = 4
+        const val PHASE_STOPPING = 5
+
+        private const val TUN2SOCKS_STARTUP_DELAY_MS = 500L
+        private const val GO_READY_TIMEOUT_MS = 25_000L
+        private const val HEALTH_TICK_MS = 5_000L
+        private const val STALL_CHECK_INTERVAL_MS = 30_000L
+        private const val STALL_PROBE_FAILURES_BEFORE_RECONNECT = 2
+        private const val NETWORK_SWITCH_DEBOUNCE_MS = 2_000L
     }
 
-    /**
-     * Check whether this service instance is usable for socket protection.
-     * Returns false if the service is stopping or was never properly initialized.
-     */
-    fun isUsableForProtect(): Boolean {
-        return currentInstance === this && !stopInProgress && (initPhase || isRunning || nativeBridgeLoaded)
-    }
-
-    /**
-     * Send a status message back to the main process via Messenger IPC.
-     */
-    private fun sendStatus(what: Int, errorMsg: String? = null) {
-        val messenger = replyMessenger ?: return
-        try {
-            val msg = Message.obtain(null, what)
-            errorMsg?.let { msg.data.putString("error", it) }
-            messenger.send(msg)
-        } catch (e: Exception) {
-            android.util.Log.w("OlcRtcVpnService", "Failed to send status $what via Messenger", e)
-        }
-    }
+    // ───────────────────────────── lifecycle ─────────────────────────────
 
     override fun onCreate() {
         super.onCreate()
-        currentInstance = this
-        val session = sessionCounter.get()
-        if (session == expectedServiceReadySession || expectedServiceReadySession == -1L) {
-            serviceReady.complete(Unit)
-        } else {
-            android.util.Log.w("OlcRtcVpnService",
-                "onCreate: session=$session != expected=$expectedServiceReadySession, serviceReady NOT signaled")
-        }
-        // Load native bridge early so native methods are safe even before ACTION_START
         ensureNativeBridgeLoaded()
-        // PRELOAD libgojni.so early in :olcrtc process lifecycle (Task 3)
         ensureGoJniLoaded()
-        android.util.Log.d("OlcRtcVpnService",
-            "VpnService created, session=$session, expected=$expectedServiceReadySession, " +
-            "currentInstance set")
-        logLoadedLibraries("olcrtc-vpn-service-oncreate")
+        Log.d(TAG, "VpnService created in pid=${android.os.Process.myPid()}")
     }
 
-    private fun logLoadedLibraries(label: String) {
-        try {
-            val maps = java.io.File("/proc/self/maps").readText()
-            val processName = if (Build.VERSION.SDK_INT >= 28) {
-                android.app.Application.getProcessName()
-            } else {
-                "<unknown>"
-            }
-            android.util.Log.d("OlcRtcVpnService", "$label " +
-                "process=$processName pid=${android.os.Process.myPid()} " +
-                "hasWgGo=${maps.contains("libwg-go.so")} " +
-                "hasGoJni=${maps.contains("libgojni.so")} " +
-                "hasOlcRtcTun2Socks=${maps.contains("libolcrtc_tun2socks.so")}")
-        } catch (e: Exception) {
-            android.util.Log.w("OlcRtcVpnService", "logLoadedLibraries failed", e)
-        }
-    }
-
-    /**
-     * Load libgojni.so early in the :olcrtc process lifecycle.
-     * This is the ONLY place in the process where this library is loaded,
-     * preventing Go runtime conflict with libwg-go.so in the main process.
-     */
-    private fun ensureGoJniLoaded(): Boolean {
-        return try {
-            System.loadLibrary("gojni")
-            android.util.Log.d("OlcRtcVpnService", "libgojni.so loaded in :olcrtc process")
-            true
-        } catch (e: UnsatisfiedLinkError) {
-            android.util.Log.e("OlcRtcVpnService", "Failed to load libgojni.so", e)
-            false
-        }
-    }
+    override fun onBind(intent: Intent?): IBinder? =
+        if (intent?.action == SERVICE_INTERFACE) super.onBind(intent) else controlMessenger.binder
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_PREPARE -> {
-                val currentSession = sessionCounter.get()
-                android.util.Log.d("OlcRtcVpnService",
-                    "ACTION_PREPARE received, session=$currentSession, " +
-                    "expected=$expectedServiceReadySession")
-
-                // Extract reply Messenger from Transport (main process)
                 extractReplyMessenger(intent)
-
-                // Load native bridge early so cleanup (ACTION_STOP) before ACTION_START
-                // can safely bypass native methods.
-                val bridgeLoaded = ensureNativeBridgeLoaded()
-                android.util.Log.d("OlcRtcVpnService",
-                    "ACTION_PREPARE: native bridge loaded=$bridgeLoaded")
-
-                // Ensure libgojni is loaded (defensive call — onCreate should have loaded it)
+                ensureNativeBridgeLoaded()
                 ensureGoJniLoaded()
-
-                if (!isRunning && !initPhase) {
-                    initPhase = true
-                }
-
-                // Always ensure notification + foreground is active
-                createNotificationChannel()
-                val notification = buildNotification("OlcRTC")
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    startForeground(FOREGROUND_SERVICE_ID, notification,
-                        android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-                } else {
-                    startForeground(FOREGROUND_SERVICE_ID, notification)
-                }
-                android.util.Log.d("OlcRtcVpnService", "VpnService initialized for socket protection")
-
-                // Complete serviceReady locally and signal main process
-                if (currentInstance === this) {
-                    val session = sessionCounter.get()
-                    if (expectedServiceReadySession == -1L || session == expectedServiceReadySession) {
-                        if (serviceReady.complete(Unit)) {
-                            android.util.Log.d("OlcRtcVpnService",
-                                "ACTION_PREPARE: serviceReady completed (session=$session)")
-                        } else {
-                            android.util.Log.d("OlcRtcVpnService",
-                                "ACTION_PREPARE: serviceReady already completed (session=$session)")
-                        }
-                    } else {
-                        android.util.Log.w("OlcRtcVpnService",
-                            "ACTION_PREPARE: session=$session != expected=$expectedServiceReadySession, " +
-                            "not completing serviceReady")
-                    }
-                }
-
-                // Notify Transport in main process that service is ready
+                if (!isRunning && !initPhase) initPhase = true
+                startForegroundCompat("OlcRTC", "Starting…")
                 sendStatus(MSG_SERVICE_READY)
             }
             ACTION_START -> {
-                android.util.Log.d("OlcRtcVpnService", "ACTION_START received for ${intent.getStringExtra(EXTRA_CONFIG_NAME)}")
+                extractReplyMessenger(intent)
                 val config = extractConfig(intent)
-                if (config != null) {
-                    // Extract reply Messenger (may differ from PREPARE's)
-                    extractReplyMessenger(intent)
-                    // Handle full startup including Go client + TUN + tun2socks
+                // Every startForegroundService() must be answered with startForeground().
+                startForegroundCompat(config?.name ?: "OlcRTC", "Connecting…")
+                if (config == null) {
+                    sendStatus(MSG_ERROR, "Invalid OlcRTC config")
+                } else if (stopInProgress || phase != PHASE_IDLE) {
+                    // The main process always stops a running session before starting a new one.
+                    sendStatus(MSG_ERROR, "OlcRTC is already running")
+                } else {
                     onStartVpn(config)
                 }
             }
-            ACTION_STOP -> {
-                // Notify transport that stop is beginning
-                sendStatus(MSG_VPN_STOPPED)
-                stopVpn(async = true)
+            ACTION_STOP -> stopVpn(reason = null)
+            null -> {
+                // Restarted by the system without an intent: nothing to resume, shut down cleanly.
+                if (!isRunning && !initPhase) stopSelf()
             }
         }
         return Service.START_NOT_STICKY
     }
 
-    /**
-     * Extract the reply-to Messenger from the intent extras.
-     * Used for IPC status communication back to OlcRtcTransport in the main process.
-     */
-    private fun extractReplyMessenger(intent: Intent?) {
+    override fun onRevoke() {
+        Log.w(TAG, "VPN revoked by the system")
+        stopVpn(reason = "VPN permission revoked (another VPN was started?)")
+    }
+
+    override fun onDestroy() {
+        Log.d(TAG, "onDestroy")
+        unregisterNetworkCallback()
+        if (isRunning || initPhase || phase != PHASE_IDLE) {
+            stopVpn(reason = "OlcRTC service destroyed", stopService = false)
+        }
+        stopExecutor.execute {
+            stopExecutor.shutdown()
+            goExecutor.shutdown()
+        }
+        super.onDestroy()
+    }
+
+    // ───────────────────────────── IPC ─────────────────────────────
+
+    private fun extractReplyMessenger(intent: Intent) {
         try {
-            replyMessenger = intent?.getParcelableExtra("reply_to", android.os.Messenger::class.java)
+            IntentCompat.getParcelableExtra(intent, EXTRA_REPLY_TO, Messenger::class.java)?.let {
+                replyMessenger = it
+            }
         } catch (e: Exception) {
-            android.util.Log.w("OlcRtcVpnService", "Failed to create reply Messenger", e)
+            Log.w(TAG, "Failed to read reply Messenger", e)
         }
     }
 
-    /**
-     * Full VPN startup sequence in the :olcrtc process:
-     * 1. Configure Mobile providers + socket protector (uses goDispatcher)
-     * 2. Start Go OlcRTC client (uses goDispatcher)
-     * 3. Wait for Go ready (uses goDispatcher)
-     * 4. Establish TUN
-     * 5. Start tun2socks
-     *
-     * All Mobile.* calls run on the dedicated goDispatcher (Task 4).
-     * libgojni.so and Mobile.* are NEVER loaded/called in the main process (Task 3).
-     */
+    private fun sendStatus(what: Int, errorMsg: String? = null) {
+        val messenger = replyMessenger ?: return
+        try {
+            val msg = Message.obtain(null, what)
+            if (errorMsg != null) msg.data = Bundle().apply { putString(KEY_ERROR, errorMsg) }
+            messenger.send(msg)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to send status $what (main process gone?)", e)
+        }
+    }
+
+    private fun sendSnapshot() {
+        val messenger = replyMessenger ?: return
+        try {
+            val msg = Message.obtain(null, MSG_STATUS_SNAPSHOT, phase, 0)
+            msg.data = Bundle().apply { putString(KEY_TUNNEL_NAME, currentConfig?.name) }
+            messenger.send(msg)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to send snapshot", e)
+        }
+    }
+
+    // ───────────────────────────── startup ─────────────────────────────
+
     private fun onStartVpn(config: OlcRtcConfig) {
+        currentConfig = config
+        phase = PHASE_STARTING
+        Log.d(
+            TAG, "Start: carrier=${config.carrier} transport=${config.transport} " +
+                "room=${OlcRtcTunnelSpec.redact(config.roomId)} client=${OlcRtcTunnelSpec.redact(config.clientId)} " +
+                "socksPort=${config.socksPort} routing=${config.appRoutingMode}"
+        )
         goExecutor.execute {
             try {
-                currentConfig = config
                 sendStatus(MSG_STARTUP_STARTED)
-
-                // ── Task 2+6: Log full safe config summary ──
-                android.util.Log.d("OlcRtcVpnService", """
-                    Config summary:
-                      carrier: ${config.carrier}
-                      transport: ${config.transport}
-                      roomId: ${config.roomId}
-                      clientId: ${config.clientId}
-                      key_fingerprint: ${config.keyHex.take(8)}...
-                      socksPort: ${config.socksPort}
-                      vp8_fps: ${config.vp8Fps}
-                      vp8_batch: ${config.vp8BatchSize}
-                      dnsServer: ${config.dnsServer}
-                      routeAllIpv4: ${config.routeAllIpv4}
-                      routeAllIpv6: ${config.routeAllIpv6}
-                      appRoutingMode: ${config.appRoutingMode}
-                """.trimIndent())
-
-                android.util.Log.d("OlcRtcVpnService", "Go client start begin: carrier=${config.carrier}")
-
-                // ── Step 1: Configure Mobile providers ──
                 sendStatus(MSG_CONFIGURE_PROVIDERS_BEGIN)
-
-                // Watchdog for configureMobileProviders timeout
-                val watchdog = Thread {
-                    Thread.sleep(5_000)
-                    if (configureStep.isNotEmpty()) {
-                        android.util.Log.e("OlcRtcVpnService",
-                            "configureMobileProviders TIMEOUT — stuck at step: $configureStep")
-                    }
-                }.apply { isDaemon = true; name = "OlcRTC-ConfigureWatchdog" }
-                watchdog.start()
-
                 configureMobileProviders()
                 sendStatus(MSG_CONFIGURE_PROVIDERS_DONE)
 
-                // ── Step 2: Start Go client ──
                 sendStatus(MSG_GO_START_BEGIN)
                 startGoClient(config)
                 sendStatus(MSG_GO_START_DONE)
-
-                // Step 3: Go ready confirmed → proceed
-                android.util.Log.d("OlcRtcVpnService", "Go client start end: success, carrier=${config.carrier}")
                 sendStatus(MSG_GO_READY)
 
-                // Task 1+5+6: After Go waitReady succeeds, proceed directly to ACTION_START / TUN.
-                // No blocking SOCKS probe. If we keep a probe, it runs async as diagnostic on IO.
-                android.util.Log.d("OlcRtcVpnService", "Proceeding to establish TUN (skipping SOCKS probe gate)")
-
-                logCliEquivalent(config)
-
-                // Post TUN + tun2socks setup to main thread (VpnService.Builder must be on main)
-                Handler(Looper.getMainLooper()).post {
-                    establishTunAndStartTun2socks(config)
-                }
-
-            } catch (e: Exception) {
-                android.util.Log.e("OlcRtcVpnService", "Go client startup failed", e)
-                sendStatus(MSG_ERROR, e.message ?: "Go startup failed")
-                // Cleanup: stop Go client, stop foreground
-                cleanupOnStartupFailure()
+                if (stopInProgress || currentConfig !== config) return@execute
+                // VpnService.Builder / establish() on the main thread.
+                mainHandler.post { establishTunAndStartTun2socks(config) }
+            } catch (e: Throwable) {
+                val reason = "OlcRTC session failed to start: ${e.message ?: e.javaClass.simpleName}"
+                Log.e(TAG, reason, e)
+                sendStatus(MSG_ERROR, reason)
+                stopVpn(reason)
             }
         }
     }
 
-    /**
-     * Configure Mobile providers (socket protector, log writer).
-     * Called on goExecutor thread (Task 4: dedicated single-thread dispatcher).
-     *
-     * Uses step tracking for watchdog timeout detection and per-call logging
-     * to isolate which Mobile.* call hangs.
-     */
     private fun configureMobileProviders() {
-        configureStep = "begin"
-        try {
-            android.util.Log.d("OlcRtcVpnService", "configureMobileProviders begin (thread=${Thread.currentThread().name})")
-
-            configureStep = "Mobile.setProtector"
-            android.util.Log.d("OlcRtcVpnService", "Mobile.setProtector begin")
-            Mobile.setProtector(object : SocketProtector {
-                override fun protect(fd: Long): Boolean {
-                    val result = this@OlcRtcVpnService.protect(fd.toInt())
-                    if (!result) protectFailed.set(true)
-                    android.util.Log.d("OlcRtcVpnService", "protect(fd=$fd) returned $result")
-                    return result
+        Mobile.setProtector(object : SocketProtector {
+            override fun protect(fd: Long): Boolean {
+                val ok = this@OlcRtcVpnService.protect(fd.toInt())
+                if (!ok) {
+                    protectFailed.set(true)
+                    Log.e(TAG, "protect(fd=$fd) failed")
                 }
-            })
-            android.util.Log.d("OlcRtcVpnService", "Mobile.setProtector done")
-
-            configureStep = "Mobile.setLogWriter"
-            android.util.Log.d("OlcRtcVpnService", "Mobile.setLogWriter begin")
-            Mobile.setLogWriter(object : LogWriter {
-                override fun writeLog(msg: String?) {
-                    android.util.Log.d("OlcRtcVpnService", "Go: ${msg ?: ""}")
-                }
-            })
-            android.util.Log.d("OlcRtcVpnService", "Mobile.setLogWriter done")
-
-            configureStep = "Mobile.setProviders"
-            android.util.Log.d("OlcRtcVpnService", "Mobile.setProviders begin")
-            Mobile.setProviders()
-            android.util.Log.d("OlcRtcVpnService", "Mobile.setProviders done")
-
-            configureStep = ""
-            android.util.Log.d("OlcRtcVpnService", "Mobile providers configured")
-        } catch (e: Exception) {
-            android.util.Log.e("OlcRtcVpnService",
-                "configureMobileProviders failed at step: $configureStep", e)
-            throw e
-        }
+                return ok
+            }
+        })
+        Mobile.setLogWriter(object : LogWriter {
+            override fun writeLog(msg: String?) {
+                Log.d(TAG, "Go: ${msg ?: ""}")
+            }
+        })
+        Mobile.setProviders()
     }
 
     /**
-     * Start the Go OlcRTC client on the dedicated goDispatcher thread.
-     * Called from goExecutor — thread affinity for all Mobile.* calls (Task 4).
+     * Start the Go client and block until its SOCKS listener is ready.
+     * Runs on [goExecutor]. Throws on failure (and leaves Go stopped).
      */
     private fun startGoClient(config: OlcRtcConfig) {
-        if (goClientStarted) {
-            throw IllegalStateException("OlcRTC Go client is already running")
+        if (Mobile.isRunning()) {
+            Log.w(TAG, "Stale Go client still running — stopping it first")
+            runCatching { Mobile.stop() }
         }
-
+        protectFailed.set(false)
         goClientStarting = true
-        var nativeStarted = false
         try {
-            android.util.Log.d("OlcRtcVpnService", "Go client start: configuring (thread=${Thread.currentThread().name})")
             Mobile.setLink("direct")
             Mobile.setTransport(config.transport)
             Mobile.setDNS(config.dnsServer)
             Mobile.setVP8Options(config.vp8Fps.toLong(), config.vp8BatchSize.toLong())
             Mobile.setDebug(false)
-
             Mobile.startWithTransport(
                 config.carrier,
                 config.transport,
@@ -501,25 +367,16 @@ class OlcRtcVpnService : VpnService() {
                 config.socksUser ?: "",
                 config.socksPass ?: ""
             )
-            android.util.Log.d("OlcRtcVpnService", "Go startWithTransport completed")
-
-            nativeStarted = true
             goClientStarted = true
 
-            android.util.Log.d("OlcRtcVpnService", "Go waitReady begin (25s timeout)")
             sendStatus(MSG_GO_WAIT_READY_BEGIN)
-            Mobile.waitReady(25_000L)
-            sendStatus(MSG_GO_WAIT_READY_DONE)
-            android.util.Log.d("OlcRtcVpnService", "Go waitReady completed, protectFailed=${protectFailed.get()}")
-
+            Mobile.waitReady(GO_READY_TIMEOUT_MS)
             if (protectFailed.get()) {
-                Mobile.stop()
-                throw IllegalStateException("Failed to protect OlcRTC socket — VpnService.protect() returned false")
+                throw IllegalStateException("VpnService.protect() failed for an OlcRTC socket")
             }
+            sendStatus(MSG_GO_WAIT_READY_DONE)
         } catch (e: Throwable) {
-            if (nativeStarted) {
-                runCatching { Mobile.stop() }
-            }
+            runCatching { Mobile.stop() }
             goClientStarted = false
             throw e
         } finally {
@@ -527,784 +384,480 @@ class OlcRtcVpnService : VpnService() {
         }
     }
 
-    /**
-     * Log the equivalent CLI command for comparison.
-     */
-    private fun logCliEquivalent(config: OlcRtcConfig) {
-        android.util.Log.d("OlcRtcVpnService", """
-            Equivalent CLI:
-            olcrtc -mode cnc -carrier ${config.carrier} -transport ${config.transport} \
-              -id ${config.roomId} -client-id ${config.clientId} \
-              -key ${config.keyHex.take(8)}... \
-              -link direct -dns ${config.dnsServer} \
-              -socks-host 127.0.0.1 -socks-port ${config.socksPort} \
-              -vp8-fps ${config.vp8Fps} -vp8-batch ${config.vp8BatchSize}
-        """.trimIndent())
-    }
-
-    /**
-     * Establish TUN interface and start tun2socks.
-     * Called on main thread (VpnService.Builder requires it).
-     */
-    private fun establishTunAndStartTun2socks(config: OlcRtcConfig) {
-        if (isRunning) return
-
-        sendStatus(MSG_TUN_SETUP_BEGIN)
-
-        val currentSession = sessionCounter.incrementAndGet()
-
-        val builder = Builder()
-        builder.setSession(config.name)
-        builder.setMtu(1500)
-
-        if (config.routeAllIpv4) {
-            builder.addAddress("10.0.2.1", 24)
-            builder.addRoute("0.0.0.0", 0)
-        }
-        if (config.routeAllIpv6) {
-            builder.addAddress("fd00:1:2:3::1", 64)
-            builder.addRoute("::", 0)
-        }
-
-        val dnsParts = config.dnsServer.split(":")
-        builder.addDnsServer(dnsParts[0])
-
-        when (config.appRoutingMode) {
-            AppRoutingMode.ALL_APPS -> { /* no per-app rules */ }
-            AppRoutingMode.ONLY_SELECTED_APPS -> {
-                config.includedApplications.forEach { builder.addAllowedApplication(it) }
-            }
-            AppRoutingMode.EXCLUDE_SELECTED_APPS -> {
-                config.excludedApplications.forEach { builder.addDisallowedApplication(it) }
-            }
-        }
-
-        // ── Task 4+5+6: Log routing config at ACTION_START ──
-        android.util.Log.d("OlcRtcVpnService", """
-            Routing config:
-              appRoutingMode: ${config.appRoutingMode}
-              includedApps (${config.includedApplications.size}): ${config.includedApplications}
-              excludedApps (${config.excludedApplications.size}): ${config.excludedApplications}
-              routeAllIpv4: ${config.routeAllIpv4}
-              routeAllIpv6: ${config.routeAllIpv6}
-              dnsServer: ${config.dnsServer}
-        """.trimIndent())
-
-        createNotificationChannel()
-        val notification = buildNotification(config.name)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(FOREGROUND_SERVICE_ID, notification,
-                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(FOREGROUND_SERVICE_ID, notification)
-        }
-
-        vpnInterface = builder.establish()
-            ?: throw IllegalStateException("Failed to establish VPN interface")
-
-        val fd = vpnInterface!!.fd
-        android.util.Log.d("OlcRtcVpnService", "TUN fd=$fd established for ${config.name}")
-        sendStatus(MSG_TUN_ESTABLISHED)
-
-        try {
-            val hevConfig = generateHevConfig(config)
-            val hevConfigFile = File(filesDir, "hev-socks5-tunnel.conf")
-            hevConfigFile.writeText(hevConfig)
-            android.util.Log.d("OlcRtcVpnService", "Saving Hev config to ${hevConfigFile.absolutePath}")
-
-            tunThreadErrored = false
-            tunThread = Thread {
-                try {
-                    val result = startTun2socksNative(hevConfigFile.absolutePath, fd)
-                    android.util.Log.d("OlcRtcVpnService", "tun2socks exited: result=$result")
-                    if (!tunThreadErrored) {
-                        sendStatus(MSG_TUN2SOCKS_EXITED)
-                    }
-                } catch (e: Exception) {
-                    android.util.Log.e("OlcRtcVpnService", "tun2socks failed", e)
-                    tunThreadErrored = true
-                    sendStatus(MSG_ERROR, "tun2socks failed: ${e.message}")
-                }
-            }.apply { isDaemon = true }.also { it.start() }
-
-            tun2socksStarted = true
-            android.util.Log.d("OlcRtcVpnService", "tun2socks thread started, tun2socksStarted=true")
-
-            Handler(Looper.getMainLooper()).postDelayed({
-                if (currentSession != sessionCounter.get()) return@postDelayed
-
-                if (!tunThreadErrored && tunThread?.isAlive == true) {
-                    android.util.Log.d("OlcRtcVpnService", "TUN2SOCKS_STARTED confirmed")
-                    sendStatus(MSG_TUN2SOCKS_STARTED)
-
-                    // ── Task 1+9: Start e2e data-path probe ──
-                    sendStatus(MSG_PROBE_START)
-                    startE2eProbe(config)
-
-                    // ── Task 7: Start tun2socks stats polling ──
-                    startTun2socksStatsPolling()
-                } else if (!tunThreadErrored) {
-                    android.util.Log.e("OlcRtcVpnService", "tun2socks died before startup delay elapsed")
-                    sendStatus(MSG_ERROR, "tun2socks died before startup delay")
-                }
-            }, TUN2SOCKS_STARTUP_DELAY_MS)
-        } catch (e: Exception) {
-            android.util.Log.e("OlcRtcVpnService", "Failed to configure tun2socks", e)
-            sendStatus(MSG_ERROR, "tun2socks config failed: ${e.message}")
-        }
-
-        isRunning = true
-
-        // ── Task 5: Log ConnectivityManager + VPN network state ──
-        logNetworkState()
-    }
-
-    /**
-     * Log ConnectivityManager active network, VPN transport, routes, DNS (Task 5).
-     */
-    private fun logNetworkState() {
-        try {
-            val cm = getSystemService(CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
-            cm.activeNetwork?.let { network ->
-                val caps = cm.getNetworkCapabilities(network)
-                val lp = cm.getLinkProperties(network)
-                android.util.Log.d("OlcRtcVpnService", """
-                    Active network: $network
-                    VPN transport active: ${caps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)}
-                    Routes: ${lp?.routes?.joinToString()}
-                    DNS: ${lp?.dnsServers?.joinToString()}
-                """.trimIndent())
-            } ?: android.util.Log.w("OlcRtcVpnService", "No active network from ConnectivityManager")
-        } catch (e: Exception) {
-            android.util.Log.w("OlcRtcVpnService", "Failed to log network state", e)
-        }
-    }
-
-    // ── Task 7: tun2socks stats polling control ──
-    @Volatile
-    private var statsPollingActive = false
-    private var statsPollThread: Thread? = null
-
-    /**
-     * Monotonically increasing session counter for e2e probe cancellation.
-     * Incremented in [stopVpn] to invalidate any in-flight probe attempts.
-     */
-    @Volatile
-    private var probeSessionId: Long = 0
-
-    // ── SOCKS5 REP code descriptions ──
-    private val SOCKS5_REP_CODES = mapOf(
-        0x00 to "Success",
-        0x01 to "General SOCKS server failure",
-        0x02 to "Connection not allowed by ruleset",
-        0x03 to "Network unreachable",
-        0x04 to "Host unreachable",
-        0x05 to "Connection refused",
-        0x06 to "TTL expired",
-        0x07 to "Command not supported",
-        0x08 to "Address type not supported"
-    )
-
-    /**
-     * e2e data-path probe: perform SOCKS5 CONNECT through 127.0.0.1:socksPort
-     * to a known endpoint. If SOCKS5 succeeds, also run an HTTP request through
-     * the VPN to verify the full TUN → tun2socks → Go → server → internet path.
-     *
-     * Retries up to 3 times with 3s delay. Total timeout ~60s.
-     *
-     * Successful SOCKS5 + HTTP → MSG_PROBE_SUCCESS.
-     * All attempts failed → MSG_PROBE_FAILURE with reason.
-     */
-    private fun startE2eProbe(config: OlcRtcConfig) {
-        val socksPort = config.socksPort
-        val mySession = ++probeSessionId
-        android.util.Log.d("OlcRTC-Probe", "e2e probe started, sessionId=$mySession")
-
-        Thread {
-            val maxAttempts = 3
-            val retryDelayMs = 3_000L
-            val startTimeMs = System.currentTimeMillis()
-            val totalTimeoutMs = 60_000L
-
-            // Log pre-probe tun2socks stats
-            logTun2socksStats("pre-probe")
-
-            for (attempt in 1..maxAttempts) {
-                // Check for cancellation before each attempt
-                if (mySession != probeSessionId) {
-                    android.util.Log.d("OlcRTC-Probe",
-                        "probe cancelled due to stop (sessionId changed, attempt $attempt/$maxAttempts)")
-                    return@Thread
-                }
-
-                try {
-                    val elapsed = System.currentTimeMillis() - startTimeMs
-                    if (elapsed >= totalTimeoutMs) {
-                        android.util.Log.w("OlcRTC-Probe",
-                            "e2e probe total timeout reached after $elapsed ms")
-                        break
-                    }
-
-                    android.util.Log.d("OlcRTC-Probe",
-                        "e2e SOCKS5 probe attempt $attempt/$maxAttempts (port=$socksPort, elapsed=${elapsed}ms)")
-
-                    val socksSuccess = performSocks5Probe(socksPort)
-                    if (socksSuccess) {
-                        // Check cancellation between SOCKS5 and HTTP probe
-                        if (mySession != probeSessionId) {
-                            android.util.Log.d("OlcRTC-Probe",
-                                "probe cancelled after SOCKS5 success (sessionId changed)")
-                            return@Thread
-                        }
-
-                        android.util.Log.d("OlcRTC-Probe",
-                            "e2e SOCKS5 probe attempt $attempt SUCCESS")
-
-                        // SOCKS5 works — now run HTTP-through-VPN to confirm full path
-                        val httpSuccess = performHttpThroughVpnProbe(config)
-                        if (httpSuccess) {
-                            // Log post-probe tun2socks stats
-                            logTun2socksStats("post-probe")
-
-                            android.util.Log.d("OlcRTC-Probe",
-                                "e2e HTTP-through-VPN probe SUCCESS — full data path confirmed")
-
-                            // Check cancellation before sending success
-                            if (mySession != probeSessionId) {
-                                android.util.Log.d("OlcRTC-Probe",
-                                    "probe success ignored: stale session")
-                                return@Thread
-                            }
-                            sendStatus(MSG_PROBE_SUCCESS)
-                            return@Thread
-                        } else {
-                            android.util.Log.w("OlcRTC-Probe",
-                                "SOCKS5 OK but HTTP-through-VPN failed on attempt $attempt")
-                        }
-                    } else {
-                        android.util.Log.w("OlcRTC-Probe",
-                            "e2e SOCKS5 probe attempt $attempt FAILED, retrying in ${retryDelayMs}ms...")
-                    }
-
-                    if (attempt < maxAttempts) {
-                        Thread.sleep(retryDelayMs)
-                    }
-                } catch (e: Exception) {
-                    android.util.Log.e("OlcRTC-Probe",
-                        "e2e probe attempt $attempt error: ${e.message}", e)
-                    if (attempt < maxAttempts) {
-                        Thread.sleep(retryDelayMs)
-                    }
-                }
-            }
-
-            // All attempts failed — check cancellation before reporting failure
-            if (mySession != probeSessionId) {
-                android.util.Log.d("OlcRTC-Probe",
-                    "probe failure ignored: stale session")
-                return@Thread
-            }
-
-            logTun2socksStats("post-probe-failed")
-            android.util.Log.e("OlcRTC-Probe",
-                "e2e probe FAILED after $maxAttempts attempts (${System.currentTimeMillis() - startTimeMs}ms)")
-            sendStatus(MSG_PROBE_FAILURE,
-                "OlcRTC remote stream timeout ($maxAttempts attempts)")
-        }.apply { isDaemon = true; name = "OlcRTC-E2eProbe" }.start()
-    }
-
-    /**
-     * Perform a minimal SOCKS5 CONNECT probe through 127.0.0.1:socksPort
-     * to 1.1.1.1:80, then send a bare HTTP request to confirm data flow.
-     *
-     * Returns true if the full path works, false otherwise.
-     */
-    /**
-     * Data class for SOCKS5 probe target configuration.
-     */
-    private data class Socks5Target(
-        val typeLabel: String,  // e.g. "IPv4", "domain"
-        val atyp: Int,          // SOCKS5 address type: 0x01=IPv4, 0x03=domain
-        val host: String,       // target host
-        val hostBytes: ByteArray, // pre-computed host bytes
-        val port: Int           // target port
-    )
-
-    /**
-     * SOCKS5 e2e probe with enhanced diagnostics.
-     * Tries multiple probe targets (IPv4 literal, domain) and logs each result.
-     * Returns true if ANY target succeeds with SOCKS5 CONNECT + HTTP data.
-     */
-    private fun performSocks5Probe(socksPort: Int): Boolean {
-        // Define probe targets: IPv4 literal (ATYP=0x01) and domain (ATYP=0x03)
-        val targets = listOf(
-            Socks5Target("IPv4", 0x01, "1.1.1.1", byteArrayOf(1, 1, 1, 1), 80),
-            Socks5Target("domain", 0x03, "1.1.1.1", "1.1.1.1".toByteArray(), 80),
-            Socks5Target("domain", 0x03, "example.com", "example.com".toByteArray(), 80)
-        )
-
-        var sock: java.net.Socket? = null
-        try {
-            val connectStart = System.currentTimeMillis()
-            sock = java.net.Socket()
-            sock.connect(java.net.InetSocketAddress("127.0.0.1", socksPort), 15_000)
-            sock.soTimeout = 15_000
-            android.util.Log.d("OlcRTC-Probe",
-                "SOCKS socket connected to 127.0.0.1:$socksPort in ${System.currentTimeMillis() - connectStart}ms")
-
-            // ── SOCKS5 greeting: version 5, 1 auth method (no auth) ──
-            sock.outputStream.write(byteArrayOf(0x05, 0x01, 0x00))
-            val greetingResp = ByteArray(2)
-            if (!readFully(sock, greetingResp, 0, 2)) {
-                android.util.Log.w("OlcRTC-Probe", "SOCKS5 greeting read failed (EOF)")
-                sock.close(); sock = null; return false
-            }
-            if (greetingResp[0] != 0x05.toByte() || greetingResp[1] != 0x00.toByte()) {
-                val ver = greetingResp[0].toInt() and 0xFF
-                val method = greetingResp[1].toInt() and 0xFF
-                android.util.Log.w("OlcRTC-Probe",
-                    "SOCKS5 greeting rejected: VER=$ver, METHOD=$method")
-                sock.close(); sock = null; return false
-            }
-
-            // Try each probe target
-            for (target in targets) {
-                val targetStart = System.currentTimeMillis()
-                val repCode = trySocks5Connect(sock!!, target)
-                val elapsed = System.currentTimeMillis() - targetStart
-                val reason = SOCKS5_REP_CODES[repCode] ?: "unknown ($repCode)"
-
-                android.util.Log.d("OlcRTC-Probe",
-                    "Probe result: type=${target.typeLabel}, ATYP=0x${target.atyp.toString(16)}, " +
-                    "host=${target.host}, port=${target.port}, REP=$repCode ($reason), " +
-                    "elapsed=${elapsed}ms")
-
-                if (repCode == 0x00) {
-                    // CONNECT succeeded — send HTTP request through the tunnel
-                    sock!!.outputStream.write("GET / HTTP/1.0\r\nHost: ${target.host}\r\n\r\n".toByteArray())
-                    sock!!.soTimeout = 10_000
-                    val httpResp = ByteArray(256)
-                    val n = sock!!.inputStream.read(httpResp)
-
-                    if (n > 0) {
-                        val preview = String(httpResp, 0, n.coerceAtMost(128))
-                        android.util.Log.d("OlcRTC-Probe",
-                            "HTTP response from ${target.host}: $n bytes, preview: ${preview.take(80)}")
-                        sock!!.close(); sock = null
-                        return true
-                    }
-                    android.util.Log.w("OlcRTC-Probe",
-                        "No HTTP response data from ${target.host} after CONNECT success")
-                }
-
-                // Reconnect socket for next target (SOCKS5 connection is closed after each attempt)
-                try { sock?.close() } catch (_: Exception) { }
-                sock = java.net.Socket()
-                sock!!.connect(java.net.InetSocketAddress("127.0.0.1", socksPort), 5_000)
-                sock!!.soTimeout = 15_000
-                // Re-send greeting for new connection
-                sock!!.outputStream.write(byteArrayOf(0x05, 0x01, 0x00))
-                val greetAgain = ByteArray(2)
-                if (!readFully(sock!!, greetAgain, 0, 2) ||
-                    greetAgain[0] != 0x05.toByte() || greetAgain[1] != 0x00.toByte()) {
-                    android.util.Log.w("OlcRTC-Probe",
-                        "Failed to re-greeting after target ${target.typeLabel}")
-                    sock!!.close(); sock = null
-                    return false
-                }
-            }
-
-            // All targets failed
-            sock?.close()
-            sock = null
-            return false
-        } catch (e: java.net.SocketTimeoutException) {
-            android.util.Log.w("OlcRTC-Probe",
-                "SOCKS5 probe socket timeout: ${e.message}")
-            try { sock?.close() } catch (_: Exception) { }
-            return false
-        } catch (e: Exception) {
-            android.util.Log.w("OlcRTC-Probe",
-                "SOCKS5 probe failed: ${e.message}")
-            try { sock?.close() } catch (_: Exception) { }
-            return false
-        }
-    }
-
-    /**
-     * Perform a single SOCKS5 CONNECT request on an already-greeted socket.
-     * Returns the REP code (0x00 = success).
-     */
-    private fun trySocks5Connect(sock: java.net.Socket, target: Socks5Target): Int {
-        return try {
-            val req = when (target.atyp) {
-                0x01 -> {
-                    // IPv4 literal: ATYP=0x01, addr is 4 bytes
-                    ByteArray(10).apply {
-                        this[0] = 0x05    // version
-                        this[1] = 0x01    // CONNECT
-                        this[2] = 0x00    // reserved
-                        this[3] = 0x01    // IPv4
-                        System.arraycopy(target.hostBytes, 0, this, 4, 4)
-                        this[8] = ((target.port shr 8) and 0xFF).toByte()
-                        this[9] = (target.port and 0xFF).toByte()
-                    }
-                }
-                0x03 -> {
-                    // Domain name: ATYP=0x03
-                    ByteArray(7 + target.hostBytes.size).apply {
-                        this[0] = 0x05    // version
-                        this[1] = 0x01    // CONNECT
-                        this[2] = 0x00    // reserved
-                        this[3] = 0x03    // domain
-                        this[4] = target.hostBytes.size.toByte()
-                        System.arraycopy(target.hostBytes, 0, this, 5, target.hostBytes.size)
-                        this[5 + target.hostBytes.size] = ((target.port shr 8) and 0xFF).toByte()
-                        this[6 + target.hostBytes.size] = (target.port and 0xFF).toByte()
-                    }
-                }
-                else -> return 0xFF // unsupported address type
-            }
-
-            sock.outputStream.write(req)
-
-            // Read CONNECT response header (4 bytes: VER, REP, RSV, ATYP)
-            val respHdr = ByteArray(4)
-            if (!readFully(sock, respHdr, 0, 4)) {
-                return 0xFE // read error
-            }
-
-            val repCode = respHdr[1].toInt() and 0xFF
-            if (repCode != 0x00) {
-                return repCode
-            }
-
-            // Consume BND.ADDR + BND.PORT
-            val addrType = respHdr[3].toInt() and 0xFF
-            val addrLen: Int = when (addrType) {
-                0x01 -> 4 + 2
-                0x03 -> {
-                    val lenByte = sock.inputStream.read()
-                    if (lenByte < 0) return 0xFD
-                    lenByte + 2
-                }
-                0x04 -> 16 + 2
-                else -> 0
-            }
-            if (addrLen > 0) {
-                val bindAddr = ByteArray(addrLen)
-                if (!readFully(sock, bindAddr, 0, addrLen)) {
-                    return 0xFC
-                }
-            }
-
-            0x00 // SUCCESS
-        } catch (e: Exception) {
-            android.util.Log.w("OlcRTC-Probe",
-                "trySocks5Connect error for ${target.typeLabel}/${target.host}: ${e.message}")
-            0xFF
-        }
-    }
-
-    /**
-     * HTTP-through-VPN second probe: after SOCKS5 succeeds, make an HTTP request
-     * that is automatically routed through the Android VPN (TUN → tun2socks →
-     * Go client → carrier → server peer → internet).
-     *
-     * This confirms the FULL data path, not just the Go→server link.
-     *
-     * Uses HttpURLConnection which honors the system-wide VPN routing.
-     * The target is 1.1.1.1:80 (same as the SOCKS5 probe) for consistency.
-     */
-    private fun performHttpThroughVpnProbe(config: OlcRtcConfig): Boolean {
-        try {
-            val url = java.net.URL("http://1.1.1.1/")
-            val conn = url.openConnection() as java.net.HttpURLConnection
-            conn.connectTimeout = 10_000
-            conn.readTimeout = 10_000
-            conn.instanceFollowRedirects = false
-
-            val startMs = System.currentTimeMillis()
-            val responseCode = conn.responseCode
-            val elapsed = System.currentTimeMillis() - startMs
-
-            // Read response body (first 128 bytes for diagnostic)
-            val body = try {
-                conn.inputStream.bufferedReader().use { it.readText().take(80) }
-            } catch (_: Exception) { "<body read failed>" }
-            conn.disconnect()
-
-            android.util.Log.d("OlcRTC-Probe",
-                "HTTP-through-VPN to 1.1.1.1:80: HTTP $responseCode in ${elapsed}ms, " +
-                "body=${body.take(40)}")
-
-            // Any 2xx/3xx response means the VPN path works
-            if (responseCode in 200..399) {
-                return true
-            }
-            android.util.Log.w("OlcRTC-Probe",
-                "HTTP-through-VPN unexpected status: $responseCode")
-            return false
-        } catch (e: java.net.ConnectException) {
-            android.util.Log.w("OlcRTC-Probe",
-                "HTTP-through-VPN connection refused (no route through VPN): ${e.message}")
-            return false
-        } catch (e: java.net.SocketTimeoutException) {
-            android.util.Log.w("OlcRTC-Probe",
-                "HTTP-through-VPN timeout: ${e.message}")
-            return false
-        } catch (e: Exception) {
-            android.util.Log.w("OlcRTC-Probe",
-                "HTTP-through-VPN failed: ${e.message}")
-            return false
-        }
-    }
-
-    /**
-     * Read exactly [len] bytes from the socket into [buf] starting at [offset].
-     * Returns false if EOF/error before reading all bytes.
-     */
-    private fun readFully(sock: java.net.Socket, buf: ByteArray, offset: Int, len: Int): Boolean {
-        var remaining = len
-        var off = offset
-        while (remaining > 0) {
-            val n = try {
-                sock.inputStream.read(buf, off, remaining)
-            } catch (e: Exception) {
-                return false
-            }
-            if (n < 0) return false
-            remaining -= n
-            off += n
-        }
-        return true
-    }
-
-    /**
-     * Start periodic tun2socks stats polling (Task 7).
-     * Logs tx_packets, tx_bytes, rx_packets, rx_bytes every 10 seconds.
-     */
-    private fun startTun2socksStatsPolling() {
-        if (statsPollingActive) return
-        statsPollingActive = true
-        statsPollThread = Thread {
-            android.util.Log.d("OlcRTC-Stats", "tun2socks stats polling started")
-            while (statsPollingActive) {
-                try {
-                    Thread.sleep(10_000L)
-                    if (!statsPollingActive) break
-                    logTun2socksStats("periodic")
-                } catch (e: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    break
-                } catch (e: Exception) {
-                    android.util.Log.w("OlcRTC-Stats", "Stats polling error", e)
-                }
-            }
-            android.util.Log.d("OlcRTC-Stats", "tun2socks stats polling stopped")
-        }.apply { isDaemon = true; name = "OlcRTC-StatsPoll" }.also { it.start() }
-    }
-
-    private fun stopStatsPolling() {
-        statsPollingActive = false
-        statsPollThread?.interrupt()
-        statsPollThread = null
-    }
-
-    /**
-     * Log current tun2socks traffic counters.
-     * @param tag optional context tag like "pre-probe", "post-probe", "periodic"
-     */
-    private fun logTun2socksStats(tag: String = "") {
-        try {
-            val stats = getTun2socksStatsNative()
-            if (stats != null && stats.size >= 4) {
-                val label = if (tag.isNotEmpty()) " [$tag]" else ""
-                android.util.Log.d("OlcRTC-Stats", """
-                    tun2socks stats$label:
-                      tx_packets: ${stats[0]}
-                      tx_bytes: ${stats[1]}
-                      rx_packets: ${stats[2]}
-                      rx_bytes: ${stats[3]}
-                """.trimIndent())
-            }
-        } catch (e: Exception) {
-            android.util.Log.w("OlcRTC-Stats", "Failed to read tun2socks stats", e)
-        }
-    }
-
-    /**
-     * Clean up on Go client startup failure before TUN is established.
-     * Called from goExecutor thread — avoids ANR and ensures thread affinity.
-     */
-    private fun cleanupOnStartupFailure() {
-        try {
-            android.util.Log.d("OlcRtcVpnService", "cleanupOnStartupFailure begin")
-            stopGoClient()
-        } catch (_: Exception) { }
-        // Defer foreground/service stop to main thread
-        Handler(Looper.getMainLooper()).post {
-            try {
-                isRunning = false
-                initPhase = false
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-            } catch (_: Exception) { }
-        }
-    }
-
-    /**
-     * Stop the Go OlcRTC client.
-     *
-     * May be called from [goExecutor] (startGoClient catch, cleanupOnStartupFailure)
-     * or from stopExecutor (stopVpn). When called from a non-goExecutor thread,
-     * dispatches to [goExecutor] for thread affinity (Task 4).
-     *
-     * Respects OLCRTC_SKIP_MOBILE_STOP_ON_STARTUP_FAILURE debug flag (Task 7).
-     */
+    /** Stop the Go client. Safe from any thread: Mobile.stop() cancels a pending waitReady. */
     private fun stopGoClient() {
-        if (!goClientStarting && !goClientStarted) {
-            android.util.Log.d("OlcRtcVpnService", "stopGoClient: not running, skipping")
-            return
-        }
-
-        if (Thread.currentThread().name == "OlcRTC-Go") {
-            // Already on goExecutor thread — call directly to avoid deadlock
-            doStopGoClient()
-        } else {
-            // Dispatch to goExecutor for thread affinity (Task 4)
-            android.util.Log.d("OlcRtcVpnService",
-                "stopGoClient: dispatching to goExecutor (caller thread=${Thread.currentThread().name})")
-            try {
-                goExecutor.submit { doStopGoClient() }.get(10, java.util.concurrent.TimeUnit.SECONDS)
-            } catch (e: Exception) {
-                android.util.Log.w("OlcRtcVpnService", "stopGoClient dispatch failed", e)
-                goClientStarted = false
-                goClientStarting = false
-            }
-        }
-    }
-
-    /**
-     * Execute the actual Mobile.stop() call.
-     * Must be called from [goExecutor] thread for thread affinity (Task 4).
-     */
-    private fun doStopGoClient() {
-        android.util.Log.d("OlcRtcVpnService",
-            "stopGoClient begin (starting=$goClientStarting, started=$goClientStarted, thread=${Thread.currentThread().name})")
-
-        // Task 7: Kill-switch for debugging
-        if (OLCRTC_SKIP_MOBILE_STOP_ON_STARTUP_FAILURE) {
-            android.util.Log.w("OlcRtcVpnService",
-                "OLCRTC_SKIP_MOBILE_STOP_ON_STARTUP_FAILURE=true: SKIPPING Mobile.stop(). " +
-                "Go runtime may leak. Process will need restart to clean up.")
-            goClientStarted = false
-            goClientStarting = false
-            return
-        }
-
+        if (!goClientStarting && !goClientStarted && !runCatching { Mobile.isRunning() }.getOrDefault(false)) return
         try {
             Mobile.stop()
-            android.util.Log.d("OlcRtcVpnService", "Go client stopped")
-        } catch (e: Exception) {
-            android.util.Log.w("OlcRtcVpnService", "stopGoClient failed", e)
+            Log.d(TAG, "Go client stopped")
+        } catch (e: Throwable) {
+            Log.w(TAG, "Mobile.stop() failed", e)
         } finally {
             goClientStarted = false
             goClientStarting = false
         }
     }
 
+    /** Runs on the main thread. Any failure here stops the VPN instead of crashing the process. */
+    private fun establishTunAndStartTun2socks(config: OlcRtcConfig) {
+        if (stopInProgress || currentConfig !== config || isRunning) return
+        try {
+            sendStatus(MSG_TUN_SETUP_BEGIN)
+            val session = ++tunSession
+
+            val builder = Builder()
+            builder.setSession(config.name)
+            builder.setMtu(OlcRtcTunnelSpec.MTU)
+            builder.addAddress(OlcRtcTunnelSpec.TUN_IPV4, OlcRtcTunnelSpec.TUN_IPV4_PREFIX)
+            if (config.routeAllIpv4) {
+                builder.addRoute("0.0.0.0", 0)
+            } else {
+                builder.addRoute(OlcRtcTunnelSpec.FAKE_IP_NETWORK, OlcRtcTunnelSpec.FAKE_IP_PREFIX)
+            }
+            // Always capture IPv6 so it cannot bypass the tunnel (see OlcRtcTunnelSpec.TUN_IPV6).
+            builder.addAddress(OlcRtcTunnelSpec.TUN_IPV6, OlcRtcTunnelSpec.TUN_IPV6_PREFIX)
+            builder.addRoute("::", 0)
+            builder.addDnsServer(OlcRtcTunnelSpec.DNS_ADDRESS)
+            builder.addRoute(OlcRtcTunnelSpec.DNS_ADDRESS, 32)
+            selfRoutedThroughVpn = applyAppRouting(builder, config)
+            primaryNetwork?.let { builder.setUnderlyingNetworks(arrayOf(it)) }
+
+            startForegroundCompat(config.name, "Connecting…")
+
+            val pfd = builder.establish()
+                ?: throw IllegalStateException("VPN permission is not granted (establish() returned null)")
+            vpnInterface = pfd
+            isRunning = true
+            Log.d(TAG, "TUN established for ${config.name}")
+            sendStatus(MSG_TUN_ESTABLISHED)
+
+            val hevConfigFile = File(filesDir, "hev-socks5-tunnel.conf")
+            hevConfigFile.writeText(OlcRtcTunnelSpec.hevConfig(config.socksPort, config.socksUser, config.socksPass))
+
+            tunThreadErrored = false
+            val fd = pfd.fd
+            tunThread = Thread {
+                try {
+                    val result = startTun2socksNative(hevConfigFile.absolutePath, fd)
+                    Log.d(TAG, "tun2socks exited: result=$result")
+                    if (!tunThreadErrored && !stopInProgress) sendStatus(MSG_TUN2SOCKS_EXITED, "tun2socks exited ($result)")
+                } catch (e: Throwable) {
+                    Log.e(TAG, "tun2socks failed", e)
+                    tunThreadErrored = true
+                    sendStatus(MSG_ERROR, "tun2socks failed: ${e.message}")
+                }
+            }.apply { isDaemon = true; name = "OlcRTC-tun2socks" }
+            tunThread!!.start()
+            tun2socksStarted = true
+
+            mainHandler.postDelayed({
+                if (session != tunSession || stopInProgress) return@postDelayed
+                if (!tunThreadErrored && tunThread?.isAlive == true) {
+                    sendStatus(MSG_TUN2SOCKS_STARTED)
+                    phase = PHASE_VERIFYING
+                    sendStatus(MSG_PROBE_START)
+                    startE2eProbe(config)
+                } else {
+                    val reason = "tun2socks stopped right after start"
+                    sendStatus(MSG_ERROR, reason)
+                    stopVpn(reason)
+                }
+            }, TUN2SOCKS_STARTUP_DELAY_MS)
+        } catch (e: Throwable) {
+            val reason = "Failed to set up the VPN interface: ${e.message ?: e.javaClass.simpleName}"
+            Log.e(TAG, reason, e)
+            sendStatus(MSG_ERROR, reason)
+            stopVpn(reason)
+        }
+    }
+
     /**
-     * Stop VPN and clean up resources.
-     * @param async if true, blocking operations (native stop, Mobile.stop, thread join) run
-     *              on a background executor to avoid ANR on the main thread.
+     * Apply per-app routing. Packages that are not installed are skipped instead of
+     * throwing NameNotFoundException.
+     *
+     * @return whether this app's own traffic goes through the VPN (needed by the probe).
      */
-    private fun stopVpn(async: Boolean = false) {
-        if (!isRunning && !initPhase) {
-            android.util.Log.d("OlcRtcVpnService", "stopVpn: nothing to stop (isRunning=$isRunning, initPhase=$initPhase)")
+    private fun applyAppRouting(builder: Builder, config: OlcRtcConfig): Boolean {
+        return when (config.appRoutingMode) {
+            AppRoutingMode.ALL_APPS -> true
+            AppRoutingMode.ONLY_SELECTED_APPS -> {
+                val added = config.includedApplications.count { pkg ->
+                    runCatching { builder.addAllowedApplication(pkg) }
+                        .onFailure { Log.w(TAG, "Skipping not-installed app $pkg") }
+                        .isSuccess
+                }
+                if (added == 0) {
+                    // An allow-list with no valid entries would mean "all apps"; keep it to ourselves instead.
+                    Log.w(TAG, "No installed apps in the allow-list — routing only OlcRTC itself")
+                    builder.addAllowedApplication(packageName)
+                    true
+                } else {
+                    packageName in config.includedApplications
+                }
+            }
+            AppRoutingMode.EXCLUDE_SELECTED_APPS -> {
+                config.excludedApplications.forEach { pkg ->
+                    runCatching { builder.addDisallowedApplication(pkg) }
+                        .onFailure { Log.w(TAG, "Skipping not-installed app $pkg") }
+                }
+                packageName !in config.excludedApplications
+            }
+        }
+    }
+
+    // ───────────────────────────── probe ─────────────────────────────
+
+    /**
+     * Startup data-path check: SOCKS5 CONNECT through the olcrtc listener (with auth if
+     * configured), then — when our own traffic is routed through the VPN — an HTTP request by
+     * domain name, which exercises TUN → mapdns → tun2socks → Go → server.
+     * Failure stops the VPN rather than leaving a tunnel that blackholes traffic.
+     */
+    private fun startE2eProbe(config: OlcRtcConfig) {
+        val mySession = ++probeSessionId
+        Thread {
+            val maxAttempts = 3
+            var lastDetail = "no attempts"
+            for (attempt in 1..maxAttempts) {
+                if (mySession != probeSessionId) return@Thread
+                val socks = Socks5Probe.probe(config.socksPort, config.socksUser, config.socksPass) {
+                    mySession != probeSessionId
+                }
+                Log.d(TAG, "Probe $attempt/$maxAttempts SOCKS: ${socks.detail}")
+                if (socks.success) {
+                    if (!selfRoutedThroughVpn) {
+                        Log.d(TAG, "This app is not routed through the VPN — skipping HTTP-through-TUN check")
+                        onProbeSucceeded(mySession)
+                        return@Thread
+                    }
+                    val http = httpThroughVpnProbe()
+                    Log.d(TAG, "Probe $attempt/$maxAttempts HTTP via TUN: ${http.detail}")
+                    if (http.success) {
+                        onProbeSucceeded(mySession)
+                        return@Thread
+                    }
+                    lastDetail = http.detail
+                } else {
+                    lastDetail = socks.detail
+                }
+                if (attempt < maxAttempts) {
+                    try { Thread.sleep(3_000) } catch (_: InterruptedException) { return@Thread }
+                }
+            }
+            if (mySession != probeSessionId) return@Thread
+            val reason = "Server is not reachable through OlcRTC ($lastDetail)"
+            sendStatus(MSG_PROBE_FAILURE, reason)
+            stopVpn(reason)
+        }.apply { isDaemon = true; name = "OlcRTC-E2eProbe" }.start()
+    }
+
+    private fun onProbeSucceeded(session: Long) {
+        mainHandler.post {
+            if (session != probeSessionId || stopInProgress) return@post
+            phase = PHASE_CONNECTED
+            updateNotification(currentConfig?.name ?: "OlcRTC", "VPN is active")
+            sendStatus(MSG_PROBE_SUCCESS)
+            registerNetworkCallback()
+            startHealthMonitor()
+        }
+    }
+
+    /** HTTP by domain name from this process; goes through the VPN, so DNS is answered by mapdns. */
+    private fun httpThroughVpnProbe(): Socks5Probe.Result {
+        val urls = listOf("http://connectivitycheck.gstatic.com/generate_204", "http://example.com/")
+        val failures = mutableListOf<String>()
+        for (u in urls) {
+            try {
+                val conn = java.net.URL(u).openConnection() as java.net.HttpURLConnection
+                conn.connectTimeout = 10_000
+                conn.readTimeout = 10_000
+                conn.instanceFollowRedirects = false
+                try {
+                    val code = conn.responseCode
+                    if (code in 200..399) return Socks5Probe.Result(true, "HTTP $code from $u")
+                    failures += "$u: HTTP $code"
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (e: Exception) {
+                failures += "$u: ${e.javaClass.simpleName}"
+            }
+        }
+        return Socks5Probe.Result(false, failures.joinToString("; "))
+    }
+
+    // ───────────────────────────── health & reconnect ─────────────────────────────
+
+    /**
+     * Watches the running tunnel every [HEALTH_TICK_MS]:
+     *  - tun2socks thread died        → stop the VPN with an error (main process shows it)
+     *  - Go client exited             → reconnect the Go session (TUN stays up: no leak)
+     *  - traffic flows but the SOCKS probe fails twice in a row → reconnect
+     */
+    private fun startHealthMonitor() {
+        if (healthThread?.isAlive == true) return
+        val config = currentConfig ?: return
+        healthThread = Thread {
+            var lastStats: LongArray? = null
+            var lastStallCheck = System.currentTimeMillis()
+            var stallFailures = 0
+            while (!stopInProgress && currentConfig === config) {
+                try {
+                    Thread.sleep(HEALTH_TICK_MS)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                if (stopInProgress || currentConfig !== config) break
+
+                if (tunThread?.isAlive != true) {
+                    stopVpn("tun2socks stopped unexpectedly")
+                    break
+                }
+                if (phase == PHASE_RECONNECTING) {
+                    stallFailures = 0
+                    continue
+                }
+                if (!runCatching { Mobile.isRunning() }.getOrDefault(false)) {
+                    requestReconnect("OlcRTC session ended")
+                    continue
+                }
+
+                val now = System.currentTimeMillis()
+                if (now - lastStallCheck < STALL_CHECK_INTERVAL_MS) continue
+                lastStallCheck = now
+                val stats = runCatching { getTun2socksStatsNative() }.getOrNull()
+                val trafficSeen = stats != null && (lastStats == null || !stats.contentEquals(lastStats))
+                lastStats = stats
+                if (!trafficSeen) continue // idle: nothing to verify, don't wake the radio
+
+                val r = Socks5Probe.probe(config.socksPort, config.socksUser, config.socksPass, readTimeoutMs = 10_000) {
+                    stopInProgress
+                }
+                if (r.success) {
+                    stallFailures = 0
+                } else if (++stallFailures >= STALL_PROBE_FAILURES_BEFORE_RECONNECT) {
+                    stallFailures = 0
+                    requestReconnect("Tunnel stalled (${r.detail})")
+                }
+            }
+        }.apply { isDaemon = true; name = "OlcRTC-Health" }
+        healthThread!!.start()
+    }
+
+    /** Restart only the Go session; TUN and tun2socks stay up so traffic is held, not leaked. */
+    private fun requestReconnect(reason: String) {
+        synchronized(reconnectLock) {
+            if (stopInProgress || currentConfig == null) return
+            if (reconnectInProgress) return
+            reconnectInProgress = true
+            reconnectAttempt = 0
+        }
+        Log.w(TAG, "Reconnecting: $reason")
+        phase = PHASE_RECONNECTING
+        sendStatus(MSG_RECONNECTING, reason)
+        updateNotification(currentConfig?.name ?: "OlcRTC", "Reconnecting…")
+        scheduleReconnectAttempt(0L)
+    }
+
+    private fun scheduleReconnectAttempt(delayMs: Long) {
+        synchronized(reconnectLock) {
+            if (stopInProgress) return
+            reconnectFuture?.cancel(false)
+            reconnectFuture = try {
+                goExecutor.schedule({ doReconnectAttempt() }, delayMs, TimeUnit.MILLISECONDS)
+            } catch (e: java.util.concurrent.RejectedExecutionException) {
+                null
+            }
+        }
+    }
+
+    /** Runs on [goExecutor]. */
+    private fun doReconnectAttempt() {
+        val config = currentConfig
+        if (stopInProgress || config == null) return
+        if (networkCallback != null && networkInitialized && primaryNetwork == null) {
+            Log.d(TAG, "Reconnect paused: no network")
+            waitingForNetwork = true
             return
         }
+        val attempt = synchronized(reconnectLock) { ++reconnectAttempt }
+        Log.d(TAG, "Reconnect attempt $attempt")
+        try {
+            stopGoClient()
+            startGoClient(config)
+            if (stopInProgress || currentConfig !== config) return
+            synchronized(reconnectLock) {
+                reconnectInProgress = false
+                reconnectAttempt = 0
+            }
+            phase = PHASE_CONNECTED
+            Log.i(TAG, "Reconnected after $attempt attempt(s)")
+            sendStatus(MSG_RECONNECTED)
+            updateNotification(config.name, "VPN is active")
+        } catch (e: Throwable) {
+            if (stopInProgress) return
+            val delay = OlcRtcTunnelSpec.reconnectDelayMs(attempt)
+            Log.w(TAG, "Reconnect attempt $attempt failed: ${e.message}; next in ${delay}ms")
+            sendStatus(MSG_RECONNECTING, "Retrying in ${delay / 1000}s: ${e.message ?: e.javaClass.simpleName}")
+            scheduleReconnectAttempt(delay)
+        }
+    }
+
+    // ───────────────────────────── network monitoring ─────────────────────────────
+
+    private fun registerNetworkCallback() {
+        if (networkCallback != null) return
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                mainHandler.post {
+                    if (!availableNetworks.containsKey(network)) availableNetworks[network] = null
+                    scheduleNetworkEvaluation()
+                }
+            }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                mainHandler.post {
+                    availableNetworks[network] = caps
+                    scheduleNetworkEvaluation()
+                }
+            }
+
+            override fun onLost(network: Network) {
+                mainHandler.post {
+                    availableNetworks.remove(network)
+                    scheduleNetworkEvaluation()
+                }
+            }
+        }
+        try {
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            networkInitialized = false
+            cm.registerNetworkCallback(request, callback)
+            networkCallback = callback
+            // Existing networks are delivered via onAvailable right away; the first (debounced)
+            // evaluation only records them and never triggers a reconnect.
+            scheduleNetworkEvaluation()
+        } catch (e: Exception) {
+            Log.w(TAG, "registerNetworkCallback failed", e)
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        mainHandler.removeCallbacks(networkSwitchRunnable)
+        runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
+        availableNetworks.clear()
+        networkInitialized = false
+    }
+
+    private fun scheduleNetworkEvaluation() {
+        mainHandler.removeCallbacks(networkSwitchRunnable)
+        mainHandler.postDelayed(networkSwitchRunnable, NETWORK_SWITCH_DEBOUNCE_MS)
+    }
+
+    /** Main thread. Approximates the system default network: Wi-Fi/Ethernet over cellular. */
+    private fun evaluatePrimaryNetwork(initial: Boolean) {
+        if (stopInProgress || networkCallback == null) return
+        val candidates = availableNetworks.entries
+        val best = candidates.firstOrNull { it.value?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true }
+            ?: candidates.firstOrNull { it.value?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true }
+            ?: candidates.firstOrNull()
+        val newPrimary = best?.key
+        val previous = primaryNetwork
+        networkInitialized = true
+        if (newPrimary == previous && !initial) return
+        primaryNetwork = newPrimary
+        runCatching { setUnderlyingNetworks(newPrimary?.let { arrayOf(it) }) }
+        Log.d(TAG, "Primary network: $previous → $newPrimary (initial=$initial)")
+        if (initial) return
+
+        when {
+            newPrimary == null -> {
+                if (phase == PHASE_CONNECTED) requestReconnect("Network lost")
+            }
+            waitingForNetwork -> {
+                waitingForNetwork = false
+                scheduleReconnectAttempt(0L)
+            }
+            phase == PHASE_RECONNECTING -> scheduleReconnectAttempt(0L) // retry now on the new network
+            phase == PHASE_CONNECTED -> requestReconnect("Network changed")
+        }
+    }
+
+    // ───────────────────────────── teardown ─────────────────────────────
+
+    /**
+     * Tear everything down and stop the service. Always ends with MSG_VPN_STOPPED
+     * carrying [reason] (null = stop requested by the user).
+     */
+    private fun stopVpn(reason: String?, stopService: Boolean = true) {
         if (stopInProgress) return
+        if (!isRunning && !initPhase && phase == PHASE_IDLE) {
+            sendStatus(MSG_VPN_STOPPED, reason)
+            if (stopService) mainHandler.post { stopSelfSafely() }
+            return
+        }
         stopInProgress = true
-        android.util.Log.d("OlcRtcVpnService", "Stopping VPN (async=$async, session=${sessionCounter.get()})")
+        phase = PHASE_STOPPING
+        Log.d(TAG, "Stopping VPN, reason=${reason ?: "user request"}")
+        probeSessionId++
+        healthThread?.interrupt()
+        healthThread = null
+        synchronized(reconnectLock) {
+            reconnectFuture?.cancel(false)
+            reconnectFuture = null
+            reconnectInProgress = false
+        }
+        mainHandler.post { unregisterNetworkCallback() }
 
         val runnable = Runnable {
             try {
-                // 0. Invalidate in-flight e2e probe (Phase 2)
-                probeSessionId++
-                android.util.Log.d("OlcRtcVpnService", "probeSessionId invalidated, now=${probeSessionId}")
-
-                // 1. Stop stats polling (Task 7)
-                stopStatsPolling()
-
-                // 2. Stop Go client on dedicated thread (Task 4)
                 stopGoClient()
-
-                // 2. Signal tun2socks to quit (only if actually started and bridge loaded)
-                val shouldStopTun2socks = nativeBridgeLoaded && tun2socksStarted && tunThread != null
-                if (shouldStopTun2socks) {
-                    try {
-                        stopTun2socksNative()
-                        android.util.Log.d("OlcRtcVpnService", "tun2socks stop signal sent")
-                    } catch (e: UnsatisfiedLinkError) {
-                        android.util.Log.e("OlcRtcVpnService", "Native stopTun2socksNative unavailable", e)
-                    } catch (t: Throwable) {
-                        android.util.Log.w("OlcRtcVpnService", "stopTun2socksNative failed", t)
-                    }
-                } else {
-                    android.util.Log.d("OlcRtcVpnService",
-                        "Skipping stopTun2socksNative: nativeLoaded=$nativeBridgeLoaded, " +
-                        "tun2socksStarted=$tun2socksStarted, tunThread=${tunThread != null}")
+                if (nativeBridgeLoaded && tun2socksStarted && tunThread != null) {
+                    runCatching { stopTun2socksNative() }.onFailure { Log.w(TAG, "stopTun2socksNative failed", it) }
                 }
-
-                // 3. Wait for tun2socks thread to exit
-                val thread = tunThread
-                if (thread != null && thread.isAlive) {
-                    try {
-                        thread.join(5_000)
-                        android.util.Log.d("OlcRtcVpnService", "tun2socks thread joined")
-                    } catch (e: InterruptedException) {
-                        android.util.Log.w("OlcRtcVpnService", "Interrupted waiting for tun2socks exit", e)
-                        Thread.currentThread().interrupt()
-                    }
+                tunThread?.let { t ->
+                    if (t.isAlive) runCatching { t.join(5_000) }
+                    if (t.isAlive) Log.w(TAG, "tun2socks thread did not exit in 5s")
                 }
-
-                // 4. Close TUN fd after tun2socks has stopped
-                vpnInterface?.close()
-                vpnInterface = null
-                tunThread = null
-
-                // 5. stopForeground + stopSelf must be on the main thread
-                Handler(Looper.getMainLooper()).post {
+                runCatching { vpnInterface?.close() }
+            } catch (t: Throwable) {
+                Log.e(TAG, "stopVpn failed", t)
+            } finally {
+                mainHandler.post {
+                    vpnInterface = null
+                    tunThread = null
+                    tun2socksStarted = false
                     isRunning = false
                     initPhase = false
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    currentConfig = null
+                    primaryNetwork = null
+                    waitingForNetwork = false
+                    phase = PHASE_IDLE
                     stopInProgress = false
+                    sendStatus(MSG_VPN_STOPPED, reason)
+                    if (stopService) stopSelfSafely()
                 }
-            } catch (t: Throwable) {
-                android.util.Log.e("OlcRtcVpnService", "stopVpn runnable failed", t)
-                stopInProgress = false
             }
         }
-
-        if (async) {
+        try {
             stopExecutor.execute(runnable)
-        } else {
+        } catch (e: java.util.concurrent.RejectedExecutionException) {
             runnable.run()
         }
     }
 
-    override fun onDestroy() {
-        val currentSession = sessionCounter.get()
-        android.util.Log.d("OlcRtcVpnService", "onDestroy, session=$currentSession")
-        currentInstance = null
-        stopVpn(async = true)
-        stopExecutor.execute { stopExecutor.shutdown() }
-        super.onDestroy()
+    private fun stopSelfSafely() {
+        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        stopSelf()
     }
 
-    // ── Helpers (unchanged) ──
+    // ───────────────────────────── helpers ─────────────────────────────
 
     private fun extractConfig(intent: Intent): OlcRtcConfig? {
         val name = intent.getStringExtra(EXTRA_CONFIG_NAME) ?: return null
@@ -1312,98 +865,89 @@ class OlcRtcVpnService : VpnService() {
         val room = intent.getStringExtra(EXTRA_CONFIG_ROOM) ?: return null
         val client = intent.getStringExtra(EXTRA_CONFIG_CLIENT) ?: return null
         val key = intent.getStringExtra(EXTRA_CONFIG_KEY) ?: return null
-        val transport = intent.getStringExtra(EXTRA_CONFIG_TRANSPORT) ?: "datachannel"
-        val socksPort = intent.getIntExtra(EXTRA_CONFIG_SOCKS_PORT, 1080)
-        val dns = intent.getStringExtra(EXTRA_CONFIG_DNS) ?: "1.1.1.1:53"
+        val defaults = OlcRtcConfig(name = name, carrier = carrier, roomId = room, clientId = client, keyHex = key)
         val appRoutingMode = intent.getStringExtra(EXTRA_CONFIG_APP_ROUTING_MODE)
-            ?.let { try { AppRoutingMode.valueOf(it) } catch (_: Exception) { null } }
+            ?.let { runCatching { AppRoutingMode.valueOf(it) }.getOrNull() }
             ?: AppRoutingMode.ALL_APPS
-        val excludedApps = intent.getStringArrayListExtra(EXTRA_CONFIG_EXCLUDED_APPS)
-            ?.toSet() ?: emptySet()
-        val includedApps = intent.getStringArrayListExtra(EXTRA_CONFIG_INCLUDED_APPS)
-            ?.toSet() ?: emptySet()
-        val routeAllIpv4 = intent.getBooleanExtra(EXTRA_CONFIG_ROUTE_ALL_IPV4, true)
-        val routeAllIpv6 = intent.getBooleanExtra(EXTRA_CONFIG_ROUTE_ALL_IPV6, false)
-        val socksUser = intent.getStringExtra(EXTRA_CONFIG_SOCKS_USER)
-        val socksPass = intent.getStringExtra(EXTRA_CONFIG_SOCKS_PASS)
-        return OlcRtcConfig(
-            name = name, carrier = carrier, roomId = room,
-            clientId = client, keyHex = key, transport = transport,
-            socksPort = socksPort, dnsServer = dns,
+        return defaults.copy(
+            transport = intent.getStringExtra(EXTRA_CONFIG_TRANSPORT) ?: defaults.transport,
+            socksPort = intent.getIntExtra(EXTRA_CONFIG_SOCKS_PORT, defaults.socksPort),
+            dnsServer = intent.getStringExtra(EXTRA_CONFIG_DNS) ?: defaults.dnsServer,
+            vp8Fps = intent.getIntExtra(EXTRA_CONFIG_VP8_FPS, defaults.vp8Fps),
+            vp8BatchSize = intent.getIntExtra(EXTRA_CONFIG_VP8_BATCH, defaults.vp8BatchSize),
             appRoutingMode = appRoutingMode,
-            excludedApplications = excludedApps,
-            includedApplications = includedApps,
-            routeAllIpv4 = routeAllIpv4,
-            routeAllIpv6 = routeAllIpv6,
-            socksUser = socksUser,
-            socksPass = socksPass
+            excludedApplications = intent.getStringArrayListExtra(EXTRA_CONFIG_EXCLUDED_APPS)?.toSet() ?: emptySet(),
+            includedApplications = intent.getStringArrayListExtra(EXTRA_CONFIG_INCLUDED_APPS)?.toSet() ?: emptySet(),
+            routeAllIpv4 = intent.getBooleanExtra(EXTRA_CONFIG_ROUTE_ALL_IPV4, true),
+            routeAllIpv6 = intent.getBooleanExtra(EXTRA_CONFIG_ROUTE_ALL_IPV6, defaults.routeAllIpv6),
+            socksUser = intent.getStringExtra(EXTRA_CONFIG_SOCKS_USER)?.takeIf { it.isNotEmpty() },
+            socksPass = intent.getStringExtra(EXTRA_CONFIG_SOCKS_PASS),
         )
     }
 
-    /**
-     * Load the native tun2socks bridge libraries (hev-socks5-tunnel + olcrtc_tun2socks)
-     * early in the lifecycle so they are available before any native method is called.
-     * Safe to call multiple times — once the bridge is loaded, it returns immediately.
-     */
     private fun ensureNativeBridgeLoaded(): Boolean {
         if (nativeBridgeLoaded) return true
         return try {
             System.loadLibrary("hev-socks5-tunnel")
-            android.util.Log.d("OlcRtcVpnService", "libhev-socks5-tunnel.so loaded")
             System.loadLibrary("olcrtc_tun2socks")
-            android.util.Log.d("OlcRtcVpnService", "libolcrtc_tun2socks.so loaded")
             nativeBridgeLoaded = true
-            android.util.Log.d("OlcRtcVpnService", "Native tun2socks bridge loaded")
             true
         } catch (e: UnsatisfiedLinkError) {
-            android.util.Log.e("OlcRtcVpnService", "Failed to load native tun2socks bridge", e)
+            Log.e(TAG, "Failed to load native tun2socks bridge", e)
             false
         }
     }
 
-    private fun generateHevConfig(config: OlcRtcConfig): String = buildString {
-        appendLine("tunnel:")
-        appendLine("  mtu: 1500")
-        appendLine("socks5:")
-        appendLine("  address: 127.0.0.1")
-        appendLine("  port: ${config.socksPort}")
-        config.socksUser?.let {
-            if (it.isNotEmpty()) {
-                appendLine("  username: $it")
-                appendLine("  password: ${config.socksPass ?: ""}")
-            }
+    /** libgojni.so is only ever loaded in this (:olcrtc) process. */
+    private fun ensureGoJniLoaded(): Boolean = try {
+        System.loadLibrary("gojni")
+        true
+    } catch (e: UnsatisfiedLinkError) {
+        Log.e(TAG, "Failed to load libgojni.so", e)
+        false
+    }
+
+    private fun startForegroundCompat(title: String, text: String) {
+        createNotificationChannel()
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        } else {
+            0
         }
-        appendLine("misc:")
-        appendLine("  task-stack-size: 20480")
-        appendLine("  event-loop-count: 2")
-        appendLine("  udp-timeout: 300")
-        appendLine("  tcp-timeout: 2000")
-        appendLine("  resolve-timeout: 10000")
-        appendLine("  fast-open: true")
-        appendLine("  fore-interface: false")
-        appendLine("  is-fragment: false")
+        ServiceCompat.startForeground(this, FOREGROUND_SERVICE_ID, buildNotification(title, text), type)
+    }
+
+    private fun updateNotification(title: String, text: String) {
+        runCatching {
+            getSystemService(NotificationManager::class.java)
+                ?.notify(FOREGROUND_SERVICE_ID, buildNotification(title, text))
+        }
     }
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                NOTIFICATION_CHANNEL_ID, "OlcRTC VPN",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+            val channel = NotificationChannel(NOTIFICATION_CHANNEL_ID, "OlcRTC VPN", NotificationManager.IMPORTANCE_LOW)
+            getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
         }
     }
 
-    private fun buildNotification(tunnelName: String): Notification {
+    private fun buildNotification(title: String, text: String): android.app.Notification {
         val stopIntent = Intent(this, OlcRtcVpnService::class.java).apply { action = ACTION_STOP }
-        val stopPi = PendingIntent.getService(this, 0, stopIntent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-
-        return Notification.Builder(this, NOTIFICATION_CHANNEL_ID)
-            .setContentTitle("OlcRTC: $tunnelName")
-            .setContentText("VPN is active")
+        val stopPi = PendingIntent.getService(
+            this, 0, stopIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
+        val contentPi = launchIntent?.let {
+            PendingIntent.getActivity(this, 1, it, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        }
+        return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
+            .setContentTitle("OlcRTC: $title")
+            .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(contentPi)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPi)
             .build()
     }

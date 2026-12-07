@@ -110,7 +110,7 @@ class OlcRtcUriParserTest {
         )
         val uri = OlcRtcUriParser.toUri(config, payload = mapOf("vp8-fps" to "60"))
         // Upstream format: payload before @room
-        assertTrue(uri.contains("?datachannel<vp8-fps=60>@room1"), "Expected upstream payload format, got: $uri")
+        assertTrue("Expected upstream payload format, got: $uri", uri.contains("?datachannel<vp8-fps=60>@room1"))
     }
 
     @Test
@@ -171,7 +171,7 @@ class OlcRtcUriParserTest {
         )
         // Upstream format: payload before @room
         val uri = OlcRtcUriParser.toUri(config, payload = mapOf("vp8-fps" to "60", "vp8-batch" to "64"))
-        assertTrue(uri.contains("<vp8-fps=60&vp8-batch=64>@r"), "Expected upstream format")
+        assertTrue("Expected upstream format", uri.contains("<vp8-fps=60&vp8-batch=64>@r"))
         val parsed = OlcRtcUriParser.parse(uri)
         assertNotNull(parsed)
         assertEquals("60", parsed!!.payload["vp8-fps"])

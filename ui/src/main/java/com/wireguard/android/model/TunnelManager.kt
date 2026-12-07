@@ -12,6 +12,7 @@ import android.util.Log
 import android.widget.Toast
 import androidx.databinding.BaseObservable
 import com.wireguard.android.BuildConfig
+import com.wireguard.android.olcrtc.OlcRtcManager
 import androidx.databinding.Bindable
 import com.wireguard.android.Application.Companion.get
 import com.wireguard.android.Application.Companion.getBackend
@@ -200,6 +201,12 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         var newState = tunnel.state
         var throwable: Throwable? = null
         try {
+            val goingUp = state == Tunnel.State.UP || (state == Tunnel.State.TOGGLE && tunnel.state != Tunnel.State.UP)
+            if (goingUp && OlcRtcManager.connectionState.value.isActive) {
+                // Only one VPN interface can exist; release the OlcRTC one first.
+                Log.i(TAG, "Stopping OlcRTC before bringing up ${tunnel.name}")
+                OlcRtcManager.disconnectAndWait()
+            }
             newState = withContext(Dispatchers.IO) { getBackend().setState(tunnel, state, tunnel.getConfigAsync()) }
             if (newState == Tunnel.State.UP)
                 lastUsedTunnel = tunnel

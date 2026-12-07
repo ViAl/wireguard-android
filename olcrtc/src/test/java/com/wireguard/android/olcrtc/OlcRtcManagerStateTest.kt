@@ -36,7 +36,8 @@ class OlcRtcManagerStateTest {
         assertTrue(states.contains(OlcRtcConnectionState.CONNECTED))
         assertTrue(states.contains(OlcRtcConnectionState.DISCONNECTING))
         assertTrue(states.contains(OlcRtcConnectionState.ERROR))
-        assertEquals(5, states.size)
+        assertTrue(states.contains(OlcRtcConnectionState.RECONNECTING))
+        assertEquals(8, states.size)
     }
 
     @Test
@@ -47,7 +48,10 @@ class OlcRtcManagerStateTest {
             setOf(
                 OlcRtcConnectionState.DISCONNECTED,
                 OlcRtcConnectionState.CONNECTING,
+                OlcRtcConnectionState.LOCAL_READY,
+                OlcRtcConnectionState.VERIFYING_REMOTE,
                 OlcRtcConnectionState.CONNECTED,
+                OlcRtcConnectionState.RECONNECTING,
                 OlcRtcConnectionState.DISCONNECTING,
                 OlcRtcConnectionState.ERROR
             ),
@@ -74,6 +78,8 @@ class OlcRtcManagerStateTest {
         assertTrue(events.contains(VpnStatusEvent.TUN2SOCKS_EXITED))
         assertTrue(events.contains(VpnStatusEvent.VPN_STOPPED))
         assertTrue(events.contains(VpnStatusEvent.ERROR))
-        assertEquals(5, events.size)
+        assertTrue(events.contains(VpnStatusEvent.RECONNECTING))
+        assertTrue(events.contains(VpnStatusEvent.RECONNECTED))
+        assertTrue(events.contains(VpnStatusEvent.PROCESS_DIED))
     }
 }

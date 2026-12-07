@@ -77,3 +77,49 @@ Check logcat for these patterns:
 - No duplicate `"Go startWithTransport completed"` without matching stop
 - Session IDs in VpnService match between create and transport signal
 - `"connect ignored: already CONNECTING"` on duplicate taps
+
+---
+
+# Manual Verification — Tunnel Reliability Fixes
+
+Logcat: `adb logcat -s OlcRtcManager:V OlcRtcTransport:V OlcRtcVpnService:V`
+
+## Test 9: Startup failure is reported as an error
+1. Add a tunnel with a wrong key (or a room that does not exist)
+2. Tap Connect
+3. ✅ Verify: status ends in `● Error: …` with a reason, never `● Connected`
+4. ✅ Verify: no VPN key icon remains in the status bar; no reconnect loop in logcat
+
+## Test 10: DNS works through the tunnel
+1. Connect a valid tunnel; Settings → Network → Private DNS = **Off**
+2. Open https://example.com and any site by name in a browser
+3. ✅ Verify: pages load (DNS is answered by hev mapdns, the server resolves the name)
+
+## Test 11: No IPv6 leak
+1. On a network with IPv6 (mobile data on most carriers), connect
+2. Open https://test-ipv6.com or https://ipleak.net
+3. ✅ Verify: no IPv6 address of the phone is shown; IPv4 is the server's address
+
+## Test 12: Network switch
+1. Connect on Wi-Fi, then turn Wi-Fi off (switch to mobile data), then back on
+2. ✅ Verify: status shows `◌ Reconnecting…` and returns to `● Connected` within ~30s
+3. ✅ Verify: traffic works after each switch; nothing goes out with the real IP while reconnecting
+
+## Test 13: Stop from the notification / revoke
+1. Connect, then tap **Stop** in the OlcRTC notification
+2. ✅ Verify: the app shows `○ Disconnected`
+3. Connect again, then start another VPN app
+4. ✅ Verify: the app shows `● Error: VPN permission revoked …`
+
+## Test 14: WireGuard while OlcRTC is up
+1. Connect OlcRTC, then turn on a WireGuard tunnel
+2. ✅ Verify: OlcRTC disconnects first, WireGuard comes up and passes traffic
+
+## Test 15: App process restart
+1. Connect OlcRTC, then `adb shell am kill com.wireguard.android` (main process only) or swipe the app away
+2. Reopen the app
+3. ✅ Verify: the OlcRTC tab still shows `● Connected` and Disconnect works
+
+## Test 16: Per-app routing with an uninstalled package
+1. In an OlcRTC config with "only selected apps", include a package that is not installed
+2. ✅ Verify: connect works (the package is skipped), no crash of the `:olcrtc` process
