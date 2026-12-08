@@ -3,12 +3,16 @@
 #
 # Two server slots (olcrtc-jazz@a / olcrtc-jazz@b) take turns. A rotation creates a fresh Jazz
 # room in the idle slot, makes it the active one, keeps the old room alive for $GRACE so clients
-# can move over, then retires it. The current rooms are published as an olcrtc subscription
-# (docs/sub.md format) on 127.0.0.1 only: clients fetch it *through the tunnel*, so the file with
-# the shared key is never exposed to the internet.
+# can move over, then retires it. The timer rotates every 1-2 h at random.
+#
+# The current rooms are published as an olcrtc subscription (docs/sub.md format) twice:
+#  - in clear on 127.0.0.1 only: connected phones fetch it *through the tunnel*;
+#  - as an encrypted "beacon" (AES-256-CTR + HMAC-SHA256, keys derived from KEY), which
+#    BEACON_PUSH uploads to public places so phones that were offline can still find the room.
+#    The beacon reveals nothing without the shared key.
 #
 #   olcrtc-rotate init      adopt JAZZ_ROOM from olcrtc.env as slot "a" (no new room)
-#   olcrtc-rotate rotate    create a new room in the idle slot and switch to it
+#   olcrtc-rotate rotate [--force]  new room in the idle slot, switch to it (skipped while that slot is in grace)
 #   olcrtc-rotate retire S  stop slot S (scheduled by rotate after $GRACE)
 #   olcrtc-rotate publish   rewrite the subscription from the running slots
 #   olcrtc-rotate share     print the olcrtc:// link (with subscription) to import in the app
@@ -24,8 +28,12 @@ WWW=$STATE/www
 . "$ENV"
 [ -f "$CONF" ] && . "$CONF"
 BIN=${BIN:-/usr/local/bin/olcrtc}
-GRACE=${GRACE:-12h}
-REFRESH=${REFRESH:-10m}
+GRACE=${GRACE:-40m}
+REFRESH=${REFRESH:-5m}
+# Command run with the beacon file path after each publish (uploads it to public mirrors).
+BEACON_PUSH=${BEACON_PUSH:-}
+# Public URLs of the beacon, "|"-separated; added to the link printed by "share".
+BEACON_URLS=${BEACON_URLS:-}
 SUB_PORT=${SUB_PORT:-8899}
 SUB_NAME=${SUB_NAME:-olcrtc}
 DNS=${DNS:-1.1.1.1:53}
@@ -49,6 +57,26 @@ create_room() {
 	echo "${line#Jazz room created: }"
 }
 
+hmac_hex() { # hexkey message -> hex HMAC-SHA256
+	printf '%s' "$2" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$1" | awk '{print $NF}'
+}
+
+# Encrypt a subscription file into the beacon format the app understands:
+#   olcb1:<base64(iv[16] || AES-256-CTR(encKey, iv, text) || HMAC-SHA256(macKey, "olcb1" || iv || ct))>
+# encKey = HMAC-SHA256(KEY, "olcrtc beacon enc v1"), macKey = HMAC-SHA256(KEY, "olcrtc beacon mac v1").
+beacon() {
+	local enc mac dir iv
+	enc=$(hmac_hex "$KEY" "olcrtc beacon enc v1")
+	mac=$(hmac_hex "$KEY" "olcrtc beacon mac v1")
+	dir=$(mktemp -d)
+	openssl rand 16 > "$dir/iv"
+	iv=$(od -An -tx1 -v "$dir/iv" | tr -d ' \n')
+	openssl enc -aes-256-ctr -K "$enc" -iv "$iv" -in "$1" -out "$dir/ct"
+	{ printf olcb1; cat "$dir/iv" "$dir/ct"; } | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$mac" -binary > "$dir/tag"
+	printf 'olcb1:%s\n' "$(cat "$dir/iv" "$dir/ct" "$dir/tag" | base64 -w0)"
+	rm -rf "$dir"
+}
+
 publish() {
 	mkdir -p "$WWW"
 	chmod 755 "$STATE" "$WWW"
@@ -70,7 +98,14 @@ publish() {
 		if [ -n "$a" ] && slot_running "$o" && [ -n "$(slot_room "$o")" ]; then uri "$(slot_room "$o")"; fi
 	} > "$tmp"
 	chmod 644 "$tmp"
+	beacon "$tmp" > "$STATE/beacon.txt.tmp"
 	mv -f "$tmp" "$WWW/$SUB_TOKEN.txt"
+	chmod 644 "$STATE/beacon.txt.tmp"
+	mv -f "$STATE/beacon.txt.tmp" "$STATE/beacon.txt"
+	if [ -n "$BEACON_PUSH" ]; then
+		# A failed upload must not break the rotation itself; the next publish retries.
+		timeout 60 $BEACON_PUSH "$STATE/beacon.txt" || log "beacon push failed ($BEACON_PUSH)"
+	fi
 	# The canary follows the active room.
 	if [ -n "$a" ]; then
 		printf 'JAZZ_ROOM=%s\n' "$(slot_room "$a")" > "$STATE/active.env.tmp"
@@ -103,6 +138,14 @@ init)
 rotate)
 	old=$(active)
 	new=$(other "${old:-b}")
+	# Only two slots: never recycle one whose room is still in its grace period (phones may
+	# still be moving off it). Happens on back-to-back rotations, e.g. a timer reload.
+	if [ "${2:-}" != --force ] && systemctl is-active --quiet "olcrtc-retire-$new.timer"; then
+		log "slot $new is still in its grace period; skipping this rotation (use: rotate --force)"
+		exit 0
+	fi
+	# A forced rotation reuses the slot: its pending retirement must not hit the new room.
+	systemctl stop "olcrtc-retire-$new.timer" "olcrtc-retire-$new.service" 2>/dev/null || true
 	room=$(create_room)
 	start_slot "$new" "$room"
 	echo "$new" > "$STATE/active"
@@ -127,7 +170,11 @@ publish) publish ;;
 share)
 	a=$(active)
 	[ -n "$a" ] || { log "not initialised"; exit 1; }
-	echo "olcrtc://jazz?datachannel<sub=$(sub_url)>@$(slot_room "$a")#$KEY%$CLIENT_ID"
+	subs=$(sub_url)
+	[ -z "$BEACON_URLS" ] || subs="$subs|$BEACON_URLS"
+	# Percent-encode what would break the link syntax; the app URL-decodes sub=.
+	subs=$(printf '%s' "$subs" | sed 's/%/%25/g; s/&/%26/g; s/@/%40/g; s/#/%23/g; s/+/%2B/g')
+	echo "olcrtc://jazz?datachannel<sub=$subs>@$(slot_room "$a")#$KEY%$CLIENT_ID"
 	;;
 status)
 	echo "active: $(active)"
@@ -136,6 +183,8 @@ status)
 		printf 'slot %s: %s room=%s\n' "$s" "$(systemctl is-active "olcrtc-jazz@$s" 2>/dev/null || true)" "${r%%:*}:***"
 	done
 	echo "subscription: $(sub_url) (reachable through the tunnel only)"
+	echo "beacon: $STATE/beacon.txt, pushed by: ${BEACON_PUSH:-<nothing>}, public URLs: ${BEACON_URLS:-<none>}"
+	systemctl list-timers olcrtc-rotate.timer --no-pager | sed -n 2p
 	;;
-*) sed -n '2,20p' "$0"; exit 2 ;;
+*) sed -n '2,24p' "$0"; exit 2 ;;
 esac

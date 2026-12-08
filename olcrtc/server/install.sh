@@ -17,10 +17,15 @@ if [ ! -f /etc/olcrtc/rotate.conf ]; then
 	cat > /etc/olcrtc/rotate.conf <<EOF
 # olcrtc-rotate / olcrtc-watchdog settings
 BIN=/usr/local/bin/olcrtc
-# How long a replaced room stays up so connected phones can move to the new one.
-GRACE=12h
-# How often phones re-read the subscription (through the tunnel).
-REFRESH=10m
+# How long a replaced room stays up so connected phones can move to the new one
+# (keep it below the 1 h minimum rotation interval: only two slots exist).
+GRACE=40m
+# How often connected phones re-read the subscription (through the tunnel).
+REFRESH=5m
+# Uploads the encrypted beacon (path as $1) to public mirrors for phones that were offline.
+BEACON_PUSH=
+# Public URLs of the beacon, "|"-separated, put into the link printed by "olcrtc-rotate share".
+BEACON_URLS=
 SUB_PORT=8899
 SUB_TOKEN=$(head -c 18 /dev/urandom | base64 | tr '+/' '-_')
 SUB_NAME=olcrtc

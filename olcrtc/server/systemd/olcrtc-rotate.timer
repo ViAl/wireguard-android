@@ -1,10 +1,12 @@
 [Unit]
-Description=Rotate the olcrtc Jazz room once a day
+Description=Rotate the olcrtc Jazz room every 1-2 hours (random)
 
 [Timer]
-OnCalendar=*-*-* 04:00:00
-RandomizedDelaySec=30m
-Persistent=true
+# Next rotation 1 h after the previous one plus a fresh random 0-60 min each time.
+OnBootSec=1h
+OnUnitActiveSec=1h
+RandomizedDelaySec=1h
+AccuracySec=1s
 
 [Install]
 WantedBy=timers.target

@@ -266,7 +266,10 @@ class OlcRtcListFragment : Fragment() {
                 appendLine("Transport: ${finalConfig.transport}")
                 appendLine("Room: ${finalConfig.roomId}")
                 appendLine("Client: ${finalConfig.clientId}")
-                if (finalConfig.subscriptionUrl != null) appendLine("Room rotation: on (subscription)")
+                if (finalConfig.subscriptionUrls.isNotEmpty()) {
+                    val inTunnel = finalConfig.subscriptionUrls.count { OlcRtcSubscriptionFetcher.isInTunnel(it) }
+                    appendLine("Room rotation: on ($inTunnel in-tunnel, ${finalConfig.subscriptionUrls.size - inTunnel} public sources)")
+                }
                 if (parsed.payload.isNotEmpty()) {
                     append("Payload: ${parsed.payload}")
                 }

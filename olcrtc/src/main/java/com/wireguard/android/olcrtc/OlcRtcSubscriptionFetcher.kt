@@ -92,5 +92,16 @@ object OlcRtcSubscriptionFetcher {
         return -1
     }
 
+    /**
+     * True for a source on the exit node's own loopback: it only exists at the far end of the
+     * tunnel, so it is fetched through SOCKS and only while connected. Anything else is a public
+     * mirror fetched directly (this app is always outside its own VPN).
+     */
+    fun isInTunnel(url: String): Boolean {
+        val host = runCatching { URI(url).host }.getOrNull()?.lowercase()?.removeSurrounding("[", "]") ?: return false
+        return url.startsWith("http://", ignoreCase = true) &&
+            (host == "localhost" || host == "::1" || host.startsWith("127.") && IPV4.matches(host))
+    }
+
     private val IPV4 = Regex("""\d{1,3}(\.\d{1,3}){3}""")
 }

@@ -34,12 +34,17 @@ data class OlcRtcConfig(
      */
     val routeAllIpv6: Boolean = false,
     /**
-     * Optional olcrtc subscription (docs/sub.md) that announces the server's current rooms.
-     * While connected the service re-reads it through the tunnel and follows room rotation;
-     * `http://127.0.0.1:…` URLs therefore address the exit node itself.
+     * Optional sources of an olcrtc subscription (docs/sub.md) announcing the server's current
+     * rooms, `|`-separated. Loopback URLs (`http://127.0.0.1:…`) address the exit node itself and
+     * are read through the tunnel while connected; any other URL is a public mirror read directly,
+     * usually holding the encrypted beacon (see [OlcRtcBeacon]) for phones that were offline.
      */
     val subscriptionUrl: String? = null,
 ) {
+    /** The individual sources in [subscriptionUrl]. */
+    val subscriptionUrls: List<String>
+        get() = subscriptionUrl?.split('|')?.map { it.trim() }?.filter { it.isNotEmpty() } ?: emptyList()
+
     companion object {
         const val MAX_NAME_LENGTH = 15
         val NAME_PATTERN = Regex("[a-zA-Z0-9_=+.-]{1,15}")
@@ -79,7 +84,7 @@ data class OlcRtcConfig(
             if (config.socksPort !in 1024..65535) return "Port must be between 1024-65535"
             if (config.vp8Fps !in 1..120) return "FPS must be 1-120"
             if (config.vp8BatchSize !in 1..256) return "Batch size must be 1-256"
-            config.subscriptionUrl?.let { url ->
+            config.subscriptionUrls.forEach { url ->
                 if (!url.startsWith("http://") && !url.startsWith("https://")) {
                     return "Subscription URL must start with http:// or https://"
                 }
