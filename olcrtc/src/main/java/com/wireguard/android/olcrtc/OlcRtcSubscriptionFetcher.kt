@@ -56,28 +56,57 @@ object OlcRtcSubscriptionFetcher {
         }
     }
 
+    /** A direct download; [viaHttpsOnly] is false if any hop (redirects included) was plain HTTP. */
+    data class Download(val body: String, val viaHttpsOnly: Boolean)
+
+    /** 3xx with a Location header; [fetchDirect] follows it. */
+    internal class HttpRedirect(val location: String) : IOException("redirect to $location")
+
+    private const val MAX_REDIRECTS = 3
+
     /**
-     * Direct download (bypassing the tunnel); this app is always outside its own VPN.
-     * `http://` goes over a raw socket: Android's cleartext policy blocks HttpURLConnection there,
-     * and plain HTTP is fine for a beacon (encrypted and authenticated). The caller must refuse
-     * anything but a beacon from an `http://` mirror.
+     * Direct download (bypassing the tunnel); this app is always outside its own VPN. Follows up
+     * to [MAX_REDIRECTS] redirects, also between http and https. `http://` goes over a raw socket:
+     * Android's cleartext policy blocks HttpURLConnection there, and plain HTTP is fine for a
+     * beacon (encrypted and authenticated). The caller must accept nothing but a beacon unless
+     * [Download.viaHttpsOnly].
      */
-    fun fetchDirect(url: String, timeoutMs: Int = 15_000): String {
-        if (url.startsWith("http://", ignoreCase = true)) {
-            val req = HttpTarget.of(url)
-            Socket().use { sock ->
-                sock.connect(InetSocketAddress(req.host, req.port), timeoutMs)
-                sock.soTimeout = timeoutMs
-                return req.exchange(sock)
+    fun fetchDirect(url: String, timeoutMs: Int = 15_000): Download {
+        var current = url
+        var httpsOnly = true
+        repeat(MAX_REDIRECTS + 1) {
+            val plain = current.startsWith("http://", ignoreCase = true)
+            if (plain) httpsOnly = false
+            try {
+                return Download(if (plain) fetchPlainHttp(current, timeoutMs) else fetchHttps(current, timeoutMs), httpsOnly)
+            } catch (r: HttpRedirect) {
+                current = URI(current).resolve(r.location.trim()).toString()
+                if (!current.startsWith("http://", true) && !current.startsWith("https://", true)) {
+                    throw IOException("redirect to an unsupported URL")
+                }
             }
         }
+        throw IOException("too many redirects")
+    }
+
+    private fun fetchPlainHttp(url: String, timeoutMs: Int): String {
+        val req = HttpTarget.of(url)
+        Socket().use { sock ->
+            sock.connect(InetSocketAddress(req.host, req.port), timeoutMs)
+            sock.soTimeout = timeoutMs
+            return req.exchange(sock)
+        }
+    }
+
+    private fun fetchHttps(url: String, timeoutMs: Int): String {
         val conn = URL(url).openConnection() as HttpURLConnection
         try {
             conn.connectTimeout = timeoutMs
             conn.readTimeout = timeoutMs
-            conn.instanceFollowRedirects = true
+            conn.instanceFollowRedirects = false // handled by fetchDirect, which tracks plain hops
             conn.setRequestProperty("User-Agent", "olcrtc-android")
             val code = conn.responseCode
+            if (code in REDIRECT_CODES) conn.getHeaderField("Location")?.let { throw HttpRedirect(it) }
             if (code != 200) throw IOException("HTTP $code")
             val body = readCapped(conn.inputStream, OlcRtcSubscription.MAX_SIZE_BYTES)
             return String(body, Charsets.UTF_8)
@@ -86,12 +115,19 @@ object OlcRtcSubscriptionFetcher {
         }
     }
 
+    private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
+
     internal fun parseHttpResponse(raw: ByteArray): String {
         val headerEnd = indexOf(raw, "\r\n\r\n".toByteArray())
         if (headerEnd < 0) throw IOException("malformed HTTP response")
         val statusLine = String(raw, 0, raw.indexOfFirst { it == '\r'.code.toByte() }.coerceAtLeast(0), Charsets.ISO_8859_1)
         val code = statusLine.split(' ').getOrNull(1)?.toIntOrNull()
             ?: throw IOException("malformed status line")
+        if (code in REDIRECT_CODES) {
+            String(raw, 0, headerEnd, Charsets.ISO_8859_1).split("\r\n").drop(1)
+                .firstOrNull { it.startsWith("location:", ignoreCase = true) }
+                ?.let { throw HttpRedirect(it.substringAfter(':').trim()) }
+        }
         if (code != 200) throw IOException("HTTP $code")
         val body = raw.copyOfRange(headerEnd + 4, raw.size)
         if (body.size > OlcRtcSubscription.MAX_SIZE_BYTES) throw IOException("subscription too large")

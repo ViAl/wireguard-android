@@ -93,20 +93,13 @@ class OlcRtcVpnService : VpnService() {
     @Volatile private var healthThread: Thread? = null
 
     // ── Room rotation (subscription) ──
-    /** Room the Go client joins; starts as the config's room and follows the subscription. */
-    @Volatile private var activeRoomId: String? = null
-    /** Last subscription read for the current config (from the cache file or the network). */
-    @Volatile private var subscription: OlcRtcSubscription? = null
+    /** Which room the Go client joins; follows the subscription. One per session. */
+    @Volatile private var rooms: OlcRtcRoomSelector? = null
     @Volatile private var subscriptionThread: Thread? = null
     /** Stall-triggered reconnects in a row; a stuck room is abandoned after a few. */
     @Volatile private var stallReconnects = 0
     /** Rooms tried after the startup probe failed in the current session. */
     @Volatile private var startupFailovers = 0
-    /**
-     * Room we failed over away from, with the subscription's `#update` at that time: a refresh
-     * must not send us straight back there unless the server has republished since.
-     */
-    @Volatile private var abandonedRoom: Pair<String, Long?>? = null
     @Volatile private var lastPublicFetchMs = 0L
     @Volatile private var probeSessionId = 0L
 
@@ -349,14 +342,17 @@ class OlcRtcVpnService : VpnService() {
         currentConfig = config
         stallReconnects = 0
         startupFailovers = 0
-        abandonedRoom = null
         lastPublicFetchMs = 0L
-        subscription = config.subscriptionUrl?.let { loadCachedSubscription(config) }
+        val cached = if (config.subscriptionUrls.isEmpty()) null else {
+            runCatching { OlcRtcSubscriptionCache.load(filesDir, config.name) }
+                .onFailure { Log.w(TAG, "Cached subscription unreadable", it) }.getOrNull()
+        }
         // The cached subscription may already know a newer room (rotated while we were away).
-        activeRoomId = subscription?.roomsFor(config)?.firstOrNull() ?: config.roomId
-        if (activeRoomId != config.roomId) {
-            Log.i(TAG, "Using room ${OlcRtcTunnelSpec.redact(activeRoomId!!)} from the cached subscription")
-            persistRoom(config, activeRoomId!!)
+        val selector = OlcRtcRoomSelector(config, cached)
+        rooms = selector
+        if (selector.activeRoom != config.roomId) {
+            Log.i(TAG, "Using room ${OlcRtcTunnelSpec.redact(selector.activeRoom)} from the cached subscription")
+            persistRoom(config, selector.activeRoom)
         }
         initPhase = true
         phase = PHASE_STARTING
@@ -375,7 +371,7 @@ class OlcRtcVpnService : VpnService() {
                 if (gen != sessionGen.get()) return@execute
                 // Rooms rotate every hour or two: a phone that was away asks the public mirrors
                 // (directly, the tunnel is not up yet) where the server is now.
-                if (subscriptionCacheAgeMs(config) > STARTUP_REFRESH_AGE_MS) syncRoomFromMirrors(config, "startup")
+                if (OlcRtcSubscriptionCache.ageMs(filesDir, config.name) > STARTUP_REFRESH_AGE_MS) syncRoomFromMirrors(config, "startup")
                 if (gen != sessionGen.get()) return@execute
                 sendStatus(MSG_GO_START_BEGIN)
                 startGoClient(config)
@@ -435,7 +431,7 @@ class OlcRtcVpnService : VpnService() {
             Mobile.setDNS(config.dnsServer)
             Mobile.setVP8Options(config.vp8Fps.toLong(), config.vp8BatchSize.toLong())
             Mobile.setDebug(false)
-            val room = activeRoomId ?: config.roomId
+            val room = rooms?.activeRoom ?: config.roomId
             Log.d(TAG, "Go client joining room ${OlcRtcTunnelSpec.redact(room)}")
             Mobile.startWithTransport(
                 config.carrier,
@@ -844,12 +840,13 @@ class OlcRtcVpnService : VpnService() {
                     OlcRtcSubscriptionFetcher.fetchViaSocks(url, config.socksPort, config.socksUser, config.socksPass)
                 } else {
                     lastPublicFetchMs = System.currentTimeMillis()
-                    OlcRtcSubscriptionFetcher.fetchDirect(url, PUBLIC_FETCH_TIMEOUT_MS)
-                }
-                // A plain-HTTP mirror could be tampered with on the way: only a beacon, which is
-                // authenticated with the shared key, is trusted from one.
-                if (!inTunnel && url.startsWith("http://", ignoreCase = true) && !OlcRtcBeacon.isBeacon(raw)) {
-                    throw java.io.IOException("plain http:// mirrors must serve an encrypted beacon")
+                    val download = OlcRtcSubscriptionFetcher.fetchDirect(url, PUBLIC_FETCH_TIMEOUT_MS)
+                    // Plain HTTP could be tampered with on the way: only a beacon, which is
+                    // authenticated with the shared key, is trusted from it.
+                    if (!download.viaHttpsOnly && !OlcRtcBeacon.isBeacon(download.body)) {
+                        throw java.io.IOException("plain http:// mirrors must serve an encrypted beacon")
+                    }
+                    download.body
                 }
                 val text = OlcRtcBeacon.unwrap(raw, config.keyHex)
                 val sub = OlcRtcSubscription.parse(text)
@@ -866,37 +863,45 @@ class OlcRtcVpnService : VpnService() {
         return best
     }
 
-    /** Public mirrors, at most once per [PUBLIC_FETCH_MIN_INTERVAL_MS]; true if the room changed. */
-    private fun syncRoomFromMirrors(config: OlcRtcConfig, why: String): Boolean {
+    /**
+     * Public mirrors, at most once per [PUBLIC_FETCH_MIN_INTERVAL_MS]; true if the room changed.
+     * With [abandonCurrent] (failover) the room we are leaving is not picked again.
+     */
+    private fun syncRoomFromMirrors(config: OlcRtcConfig, why: String, abandonCurrent: Boolean = false): Boolean {
         if (config.subscriptionUrls.none { !OlcRtcSubscriptionFetcher.isInTunnel(it) }) return false
         if (System.currentTimeMillis() - lastPublicFetchMs < PUBLIC_FETCH_MIN_INTERVAL_MS) return false
         val fetched = fetchSubscription(config, tunnelUp = false) ?: return false
-        return adoptSubscription(config, fetched, why)
+        return adoptSubscription(config, fetched, why, abandonCurrent)
     }
 
-    /**
-     * Take a fetched subscription unless it is older than the one we have (a stale mirror), cache
-     * it and point [activeRoomId] at its newest room. Returns true if the room changed.
-     */
-    private fun adoptSubscription(config: OlcRtcConfig, fetched: Pair<OlcRtcSubscription, String>, why: String): Boolean {
+    /** Hand a fetched subscription to the room selector, cache it and persist a new room. */
+    private fun adoptSubscription(
+        config: OlcRtcConfig,
+        fetched: Pair<OlcRtcSubscription, String>,
+        why: String,
+        abandonCurrent: Boolean = false,
+    ): Boolean {
+        val selector = rooms ?: return false
         val (sub, text) = fetched
-        val known = subscription
-        if (known != null && (sub.updatedAtEpochSec ?: 0) < (known.updatedAtEpochSec ?: 0)) {
-            Log.d(TAG, "Ignoring an older subscription ($why)")
-            return false
+        val before = selector.activeRoom
+        when (selector.adopt(sub, abandonCurrent)) {
+            OlcRtcRoomSelector.Adoption.OLDER -> {
+                Log.d(TAG, "Ignoring an older subscription ($why)")
+                return false
+            }
+            OlcRtcRoomSelector.Adoption.NO_ROOMS -> return false
+            OlcRtcRoomSelector.Adoption.SAME_ROOM -> {
+                saveCachedSubscription(config, text)
+                return false
+            }
+            OlcRtcRoomSelector.Adoption.SWITCHED -> {
+                saveCachedSubscription(config, text)
+                val after = selector.activeRoom
+                Log.i(TAG, "Room ${OlcRtcTunnelSpec.redact(before)} → ${OlcRtcTunnelSpec.redact(after)} ($why)")
+                persistRoom(config, after)
+                return true
+            }
         }
-        subscription = sub
-        saveCachedSubscription(config, text)
-        val rooms = sub.roomsFor(config)
-        val abandoned = abandonedRoom
-        val target = rooms.firstOrNull { !(abandoned != null && it == abandoned.first && sub.updatedAtEpochSec == abandoned.second) }
-            ?: rooms.first()
-        val current = activeRoomId ?: config.roomId
-        if (target == current) return false
-        Log.i(TAG, "Room ${OlcRtcTunnelSpec.redact(current)} → ${OlcRtcTunnelSpec.redact(target)} ($why)")
-        activeRoomId = target
-        persistRoom(config, target)
-        return true
     }
 
     /**
@@ -905,42 +910,18 @@ class OlcRtcVpnService : VpnService() {
      * gives another room. Blocks on the network: never call it on the main thread.
      */
     private fun failoverRoom(config: OlcRtcConfig, why: String): Boolean {
-        val current = activeRoomId ?: config.roomId
-        if (syncRoomFromMirrors(config, "mirrors, $why")) {
-            abandonedRoom = current to subscription?.updatedAtEpochSec
-            return true
-        }
-        val sub = subscription ?: return false
-        val next = sub.nextRoomAfter(config, current) ?: return false
-        Log.w(TAG, "Switching room ${OlcRtcTunnelSpec.redact(current)} → ${OlcRtcTunnelSpec.redact(next)}: $why")
-        abandonedRoom = current to sub.updatedAtEpochSec
-        activeRoomId = next
+        val selector = rooms ?: return false
+        if (syncRoomFromMirrors(config, "mirrors, $why", abandonCurrent = true)) return true
+        val before = selector.activeRoom
+        val next = selector.failover() ?: return false
+        Log.w(TAG, "Switching room ${OlcRtcTunnelSpec.redact(before)} → ${OlcRtcTunnelSpec.redact(next)}: $why")
         persistRoom(config, next)
         return true
     }
 
-    private fun subscriptionCacheFile(config: OlcRtcConfig): File {
-        val safe = config.name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(64)
-        return File(filesDir, "olcrtc_sub_${safe}_${config.name.hashCode().toUInt().toString(16)}.txt")
-    }
-
-    private fun subscriptionCacheAgeMs(config: OlcRtcConfig): Long {
-        val f = subscriptionCacheFile(config)
-        return if (f.exists()) System.currentTimeMillis() - f.lastModified() else Long.MAX_VALUE
-    }
-
-    private fun loadCachedSubscription(config: OlcRtcConfig): OlcRtcSubscription? = runCatching {
-        val f = subscriptionCacheFile(config)
-        if (f.exists()) OlcRtcSubscription.parse(f.readText()) else null
-    }.onFailure { Log.w(TAG, "Cached subscription unreadable", it) }.getOrNull()
-
     private fun saveCachedSubscription(config: OlcRtcConfig, text: String) {
-        runCatching {
-            val f = subscriptionCacheFile(config)
-            val tmp = File(f.path + ".tmp")
-            tmp.writeText(text)
-            if (!tmp.renameTo(f)) { f.delete(); tmp.renameTo(f) }
-        }.onFailure { Log.w(TAG, "Saving the subscription cache failed", it) }
+        runCatching { OlcRtcSubscriptionCache.save(filesDir, config.name, text) }
+            .onFailure { Log.w(TAG, "Saving the subscription cache failed", it) }
     }
 
     /** Remember the room in the saved config so the UI and the next start use it. */

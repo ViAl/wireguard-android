@@ -85,7 +85,7 @@ data class OlcRtcConfig(
             if (config.vp8Fps !in 1..120) return "FPS must be 1-120"
             if (config.vp8BatchSize !in 1..256) return "Batch size must be 1-256"
             config.subscriptionUrls.forEach { url ->
-                if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
                     return "Subscription URL must start with http:// or https://"
                 }
             }

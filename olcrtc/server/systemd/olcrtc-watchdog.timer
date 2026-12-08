@@ -1,5 +1,5 @@
 [Unit]
-Description=Run olcrtc-watchdog every 2 minutes
+Description=Run olcrtc-watchdog (canary check, old-slot retirement) every 2 minutes
 
 [Timer]
 OnBootSec=3min

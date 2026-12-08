@@ -13,9 +13,10 @@
 #
 #   olcrtc-rotate init      adopt JAZZ_ROOM from olcrtc.env as slot "a" (no new room)
 #   olcrtc-rotate rotate [--force]  new room in the idle slot, switch to it (skipped while that slot is in grace)
-#   olcrtc-rotate retire S  stop slot S (scheduled by rotate after $GRACE)
-#   olcrtc-rotate publish   rewrite the subscription from the running slots
-#   olcrtc-rotate share     print the olcrtc:// link (with subscription) to import in the app
+#   olcrtc-rotate retire S  stop slot S now
+#   olcrtc-rotate reap      retire the old slot once its grace period is over (run by olcrtc-watchdog)
+#   olcrtc-rotate publish   rewrite the subscription and the beacon from the running slots
+#   olcrtc-rotate share     print the olcrtc:// link (with subscription sources) to import in the app
 #   olcrtc-rotate status
 set -euo pipefail
 
@@ -29,6 +30,8 @@ WWW=$STATE/www
 [ -f "$CONF" ] && . "$CONF"
 BIN=${BIN:-/usr/local/bin/olcrtc}
 GRACE=${GRACE:-40m}
+# Timer runs closer together than this are skipped (boot, timer reloads, manual runs).
+MIN_INTERVAL=${MIN_INTERVAL:-50m}
 REFRESH=${REFRESH:-5m}
 # Command run with the beacon file path after each publish (uploads it to public mirrors).
 BEACON_PUSH=${BEACON_PUSH:-}
@@ -36,6 +39,7 @@ BEACON_PUSH=${BEACON_PUSH:-}
 BEACON_URLS=${BEACON_URLS:-}
 SUB_PORT=${SUB_PORT:-8899}
 SUB_NAME=${SUB_NAME:-olcrtc}
+CANARY_PORT=${CANARY_PORT:-18808}
 DNS=${DNS:-1.1.1.1:53}
 : "${CLIENT_ID:?CLIENT_ID missing in $ENV}" "${KEY:?KEY missing in $ENV}" "${SUB_TOKEN:?SUB_TOKEN missing in $CONF}"
 
@@ -46,6 +50,20 @@ slot_room() { sed -n 's/^JAZZ_ROOM=//p' "$STATE/slot-$1.env" 2>/dev/null || true
 slot_running() { systemctl is-active --quiet "olcrtc-jazz@$1"; }
 uri() { echo "olcrtc://jazz?datachannel@$1#$KEY%$CLIENT_ID"; }
 sub_url() { echo "http://127.0.0.1:$SUB_PORT/$SUB_TOKEN.txt"; }
+# Retirement deadlines live in files, not transient timers, so they survive a reboot.
+retire_at() { echo "$STATE/retire-$1.at"; }
+
+span_sec() { # <n>[smhd] -> seconds
+	local n=${1%[smhd]} u=${1##*[0-9]}
+	case "$n" in '' | *[!0-9]*) log "bad duration '$1' (use e.g. 40m)"; return 1 ;; esac
+	case "$u" in
+	s | '') echo "$n" ;;
+	m) echo $((n * 60)) ;;
+	h) echo $((n * 3600)) ;;
+	d) echo $((n * 86400)) ;;
+	esac
+}
+grace_sec() { span_sec "$GRACE"; }
 
 create_room() {
 	# "-id any" makes the server create a room and log "Jazz room created: <id>:<password>".
@@ -83,8 +101,9 @@ publish() {
 	[ -f "$WWW/index.html" ] || : > "$WWW/index.html" # no directory listing
 	echo ok > "$WWW/health.txt"
 	chmod 644 "$WWW/index.html" "$WWW/health.txt" # olcrtc-sub runs as a dynamic user
-	local a tmp
+	local a o tmp
 	a=$(active)
+	o=$(other "${a:-b}")
 	tmp=$(mktemp "$WWW/.sub.XXXXXX")
 	{
 		echo "#name: $SUB_NAME"
@@ -93,24 +112,27 @@ publish() {
 		echo
 		# Newest room first: the app moves to the first entry that matches its key/client.
 		if [ -n "$a" ] && [ -n "$(slot_room "$a")" ]; then uri "$(slot_room "$a")"; fi
-		local o
-		o=$(other "${a:-b}")
 		if [ -n "$a" ] && slot_running "$o" && [ -n "$(slot_room "$o")" ]; then uri "$(slot_room "$o")"; fi
 	} > "$tmp"
 	chmod 644 "$tmp"
-	beacon "$tmp" > "$STATE/beacon.txt.tmp"
 	mv -f "$tmp" "$WWW/$SUB_TOKEN.txt"
+	# The canary follows the active room.
+	if [ -n "$a" ]; then
+		printf 'JAZZ_ROOM=%s\nCANARY_PORT=%s\n' "$(slot_room "$a")" "$CANARY_PORT" > "$STATE/active.env.tmp"
+		chmod 600 "$STATE/active.env.tmp"
+		mv -f "$STATE/active.env.tmp" "$STATE/active.env"
+	fi
+	# The beacon is a best-effort extra: a failure here must not leave a half-done rotation.
+	if ! beacon "$WWW/$SUB_TOKEN.txt" > "$STATE/beacon.txt.tmp"; then
+		log "beacon encryption failed; keeping the previous beacon"
+		rm -f "$STATE/beacon.txt.tmp"
+		return 0
+	fi
 	chmod 644 "$STATE/beacon.txt.tmp"
 	mv -f "$STATE/beacon.txt.tmp" "$STATE/beacon.txt"
 	if [ -n "$BEACON_PUSH" ]; then
 		# A failed upload must not break the rotation itself; the next publish retries.
 		timeout 60 $BEACON_PUSH "$STATE/beacon.txt" || log "beacon push failed ($BEACON_PUSH)"
-	fi
-	# The canary follows the active room.
-	if [ -n "$a" ]; then
-		printf 'JAZZ_ROOM=%s\n' "$(slot_room "$a")" > "$STATE/active.env.tmp"
-		chmod 600 "$STATE/active.env.tmp"
-		mv -f "$STATE/active.env.tmp" "$STATE/active.env"
 	fi
 }
 
@@ -122,15 +144,31 @@ start_slot() { # slot room
 	slot_running "$1" || { log "olcrtc-jazz@$1 failed to start"; return 1; }
 }
 
+retire_slot() {
+	[ "$1" != "$(active)" ] || { log "refusing to retire the active slot $1"; return 1; }
+	systemctl stop "olcrtc-jazz@$1" || true
+	rm -f "$STATE/slot-$1.env" "$(retire_at "$1")"
+	publish
+	log "retired slot $1"
+}
+
 cmd=${1:-status}
 mkdir -p "$STATE"
 chmod 755 "$STATE"
+# Rotation, retirement and the watchdog's reap must not interleave.
+case "$cmd" in
+init | rotate | retire | reap | publish)
+	exec 9> "$STATE/.lock"
+	flock -w 300 9 || { log "another olcrtc-rotate is still running"; exit 1; }
+	;;
+esac
 case "$cmd" in
 init)
 	[ -z "$(active)" ] || { log "already initialised (active slot $(active))"; exit 0; }
 	[ -n "${JAZZ_ROOM:-}" ] || { log "no JAZZ_ROOM in $ENV, creating a room"; JAZZ_ROOM=$(create_room); }
 	start_slot a "$JAZZ_ROOM"
 	echo a > "$STATE/active"
+	date +%s > "$STATE/last-rotate"
 	publish
 	systemctl restart olcrtc-canary 2>/dev/null || true
 	log "initialised: slot a"
@@ -139,32 +177,41 @@ rotate)
 	old=$(active)
 	new=$(other "${old:-b}")
 	# Only two slots: never recycle one whose room is still in its grace period (phones may
-	# still be moving off it). Happens on back-to-back rotations, e.g. a timer reload.
-	if [ "${2:-}" != --force ] && systemctl is-active --quiet "olcrtc-retire-$new.timer"; then
+	# still be moving off it). Happens on back-to-back rotations, e.g. a manual run.
+	if [ "${2:-}" != --force ] && [ -f "$(retire_at "$new")" ]; then
 		log "slot $new is still in its grace period; skipping this rotation (use: rotate --force)"
 		exit 0
 	fi
+	grace=$(grace_sec)
+	last=$(cat "$STATE/last-rotate" 2>/dev/null || echo 0)
+	if [ "${2:-}" != --force ] && [ $(($(date +%s) - last)) -lt "$(span_sec "$MIN_INTERVAL")" ]; then
+		log "last rotation was less than $MIN_INTERVAL ago; skipping (use: rotate --force)"
+		exit 0
+	fi
 	# A forced rotation reuses the slot: its pending retirement must not hit the new room.
-	systemctl stop "olcrtc-retire-$new.timer" "olcrtc-retire-$new.service" 2>/dev/null || true
+	rm -f "$(retire_at "$new")"
 	room=$(create_room)
 	start_slot "$new" "$room"
 	echo "$new" > "$STATE/active"
+	date +%s > "$STATE/last-rotate"
+	[ -z "$old" ] || echo $(($(date +%s) + grace)) > "$(retire_at "$old")"
 	publish
 	systemctl restart olcrtc-canary 2>/dev/null || true
-	if [ -n "$old" ]; then
-		systemctl stop "olcrtc-retire-$old.timer" "olcrtc-retire-$old.service" 2>/dev/null || true
-		systemctl reset-failed "olcrtc-retire-$old.service" 2>/dev/null || true
-		systemd-run --quiet --unit "olcrtc-retire-$old" --on-active="$GRACE" "$(readlink -f "$0")" retire "$old"
-	fi
 	log "rotated: active slot $new, old slot ${old:-none} retires in $GRACE"
 	;;
-retire)
-	s=${2:?slot}
-	[ "$s" != "$(active)" ] || { log "refusing to retire the active slot $s"; exit 1; }
-	systemctl stop "olcrtc-jazz@$s" || true
-	rm -f "$STATE/slot-$s.env"
-	publish
-	log "retired slot $s"
+retire) retire_slot "${2:?slot}" ;;
+reap)
+	a=$(active)
+	[ -n "$a" ] || exit 0
+	s=$(other "$a")
+	f=$(retire_at "$s")
+	if [ -f "$f" ]; then
+		[ "$(date +%s)" -lt "$(cat "$f")" ] || retire_slot "$s"
+	elif [ -f "$STATE/slot-$s.env" ]; then
+		# An old slot without a deadline (e.g. left over from an interrupted rotation): give it one.
+		echo $(($(date +%s) + $(grace_sec))) > "$f"
+		log "slot $s had no retirement deadline; it retires in $GRACE"
+	fi
 	;;
 publish) publish ;;
 share)
@@ -180,11 +227,14 @@ status)
 	echo "active: $(active)"
 	for s in a b; do
 		r=$(slot_room "$s")
-		printf 'slot %s: %s room=%s\n' "$s" "$(systemctl is-active "olcrtc-jazz@$s" 2>/dev/null || true)" "${r%%:*}:***"
+		printf 'slot %s: %s room=%s' "$s" "$(systemctl is-active "olcrtc-jazz@$s" 2>/dev/null || true)" "${r%%:*}:***"
+		f=$(retire_at "$s")
+		if [ -f "$f" ]; then printf ', retires %s' "$(date -u -d "@$(cat "$f")" '+%F %T UTC')"; fi
+		echo
 	done
 	echo "subscription: $(sub_url) (reachable through the tunnel only)"
 	echo "beacon: $STATE/beacon.txt, pushed by: ${BEACON_PUSH:-<nothing>}, public URLs: ${BEACON_URLS:-<none>}"
 	systemctl list-timers olcrtc-rotate.timer --no-pager | sed -n 2p
 	;;
-*) sed -n '2,24p' "$0"; exit 2 ;;
+*) sed -n '2,20p' "$0"; exit 2 ;;
 esac

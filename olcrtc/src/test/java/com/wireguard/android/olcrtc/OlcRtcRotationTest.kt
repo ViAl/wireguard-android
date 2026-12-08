@@ -200,9 +200,42 @@ class OlcRtcRotationTest {
                 s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n$beacon\n".toByteArray())
             }
         }
-        val raw = OlcRtcSubscriptionFetcher.fetchDirect("http://127.0.0.1:${server.localPort}/b/x.txt", 5_000)
+        val got = OlcRtcSubscriptionFetcher.fetchDirect("http://127.0.0.1:${server.localPort}/b/x.txt", 5_000)
         assertTrue(request, request.startsWith("GET /b/x.txt HTTP/1.0\r\n"))
-        assertEquals(listOf("new"), OlcRtcSubscription.parse(OlcRtcBeacon.unwrap(raw, key)).roomsFor(config()))
+        assertFalse(got.viaHttpsOnly)
+        assertEquals(listOf("new"), OlcRtcSubscription.parse(OlcRtcBeacon.unwrap(got.body, key)).roomsFor(config()))
+    }
+
+    @Test
+    fun `fetchDirect follows redirects on plain http`() {
+        val paths = mutableListOf<String>()
+        thread(isDaemon = true) {
+            repeat(2) { i ->
+                server.accept().use { s ->
+                    val inp = s.getInputStream()
+                    val req = StringBuilder()
+                    while (!req.endsWith("\r\n\r\n")) req.append(inp.read().toChar())
+                    synchronized(paths) { paths += req.lineSequence().first() }
+                    val reply = if (i == 0) "HTTP/1.1 302 Found\r\nLocation: /real.txt\r\n\r\n" else "HTTP/1.1 200 OK\r\n\r\nolcb1:xyz"
+                    s.getOutputStream().write(reply.toByteArray())
+                }
+            }
+        }
+        val got = OlcRtcSubscriptionFetcher.fetchDirect("http://127.0.0.1:${server.localPort}/old.txt", 5_000)
+        assertEquals("olcb1:xyz", got.body)
+        assertEquals(listOf("GET /old.txt HTTP/1.0", "GET /real.txt HTTP/1.0"), synchronized(paths) { paths.toList() })
+    }
+
+    @Test
+    fun `parseHttpResponse reports redirects`() {
+        try {
+            OlcRtcSubscriptionFetcher.parseHttpResponse("HTTP/1.0 301 Moved\r\nX: y\r\nlocation: https://m.example/b\r\n\r\n".toByteArray())
+            fail("expected a redirect")
+        } catch (r: OlcRtcSubscriptionFetcher.HttpRedirect) {
+            assertEquals("https://m.example/b", r.location)
+        }
+        // A 3xx without Location is just an error.
+        assertThrowsIo("HTTP 304") { OlcRtcSubscriptionFetcher.parseHttpResponse("HTTP/1.0 304 Not Modified\r\n\r\n".toByteArray()) }
     }
 
     @Test

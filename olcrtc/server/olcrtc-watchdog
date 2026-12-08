@@ -20,6 +20,9 @@ log() { logger -t olcrtc-watchdog -- "$*" 2>/dev/null || true; echo "olcrtc-watc
 active=$(cat "$STATE/active" 2>/dev/null || true)
 [ -n "$active" ] || exit 0
 
+# Retire the old slot once its grace period is over (deadline files survive reboots).
+/usr/local/sbin/olcrtc-rotate reap || log "olcrtc-rotate reap failed"
+
 if ! systemctl is-active --quiet olcrtc-canary; then
 	systemctl restart olcrtc-canary
 	exit 0 # give it a cycle to join before judging

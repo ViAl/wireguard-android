@@ -81,6 +81,7 @@ class OlcRtcBeaconTest {
         assertEquals(listOf("http://127.0.0.1:8899/t.txt", "https://a.example/b.txt"), cfg.subscriptionUrls)
         assertNull(OlcRtcConfig.validate(cfg))
         assertNotNull(OlcRtcConfig.validate(cfg.copy(subscriptionUrl = "http://127.0.0.1/x|ftp://y")))
+        assertNull(OlcRtcConfig.validate(cfg.copy(subscriptionUrl = "HTTP://127.0.0.1/x|Https://a.example/b")))
         val parsed = OlcRtcUriParser.parse(
             "olcrtc://jazz?datachannel<sub=http://127.0.0.1:8899/t.txt|https://a.example/b%3Fx%3D1%26y%3D2>@r#$key%c"
         )!!

@@ -20,9 +20,11 @@ BIN=/usr/local/bin/olcrtc
 # How long a replaced room stays up so connected phones can move to the new one
 # (keep it below the 1 h minimum rotation interval: only two slots exist).
 GRACE=40m
+# Rotations closer together than this are skipped (timer reloads, reboots, manual runs).
+MIN_INTERVAL=50m
 # How often connected phones re-read the subscription (through the tunnel).
 REFRESH=5m
-# Uploads the encrypted beacon (path as $1) to public mirrors for phones that were offline.
+# Uploads the encrypted beacon (path as \$1) to public mirrors for phones that were offline.
 BEACON_PUSH=
 # Public URLs of the beacon, "|"-separated, put into the link printed by "olcrtc-rotate share".
 BEACON_URLS=

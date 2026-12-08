@@ -9,7 +9,7 @@ EnvironmentFile=/etc/olcrtc/olcrtc.env
 EnvironmentFile=/var/lib/olcrtc-rot/active.env
 ExecStart=/usr/local/bin/olcrtc -mode cnc -link direct -carrier jazz -transport datachannel \
   -id ${JAZZ_ROOM} -client-id ${CLIENT_ID} -key ${KEY} -dns ${DNS} \
-  -socks-host 127.0.0.1 -socks-port 18808 -data /var/lib/olcrtc
+  -socks-host 127.0.0.1 -socks-port ${CANARY_PORT} -data /var/lib/olcrtc
 Restart=always
 RestartSec=10
 DynamicUser=yes
