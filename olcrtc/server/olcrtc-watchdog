@@ -1,0 +1,46 @@
+#!/bin/bash
+# olcrtc-watchdog: end-to-end check of the active exit node through a canary client.
+#
+# olcrtc-canary is a regular olcrtc client on this host (SOCKS on 127.0.0.1:$CANARY_PORT) sitting in
+# the active Jazz room. Every run fetches http://127.0.0.1:$SUB_PORT/health.txt through it, i.e.
+# through Jazz and back into this host. Consecutive failures escalate:
+#   2 → restart the canary (it may be the stuck side)
+#   4 → restart the active server slot too (the server can silently drop out of the room)
+set -uo pipefail
+
+CONF=/etc/olcrtc/rotate.conf
+STATE=/var/lib/olcrtc-rot
+[ -f "$CONF" ] && . "$CONF"
+SUB_PORT=${SUB_PORT:-8899}
+CANARY_PORT=${CANARY_PORT:-18808}
+FAILS_FILE=$STATE/watchdog.fails
+
+log() { logger -t olcrtc-watchdog -- "$*" 2>/dev/null || true; echo "olcrtc-watchdog: $*" >&2; }
+
+active=$(cat "$STATE/active" 2>/dev/null || true)
+[ -n "$active" ] || exit 0
+
+if ! systemctl is-active --quiet olcrtc-canary; then
+	systemctl restart olcrtc-canary
+	exit 0 # give it a cycle to join before judging
+fi
+
+if curl -sf -o /dev/null --max-time 25 -x "socks5h://127.0.0.1:$CANARY_PORT" \
+	"http://127.0.0.1:$SUB_PORT/health.txt"; then
+	echo 0 > "$FAILS_FILE"
+	exit 0
+fi
+
+fails=$(( $(cat "$FAILS_FILE" 2>/dev/null || echo 0) + 1 ))
+echo "$fails" > "$FAILS_FILE"
+log "probe through canary failed ($fails in a row)"
+if [ "$fails" -ge 4 ]; then
+	log "restarting olcrtc-jazz@$active and the canary"
+	systemctl restart "olcrtc-jazz@$active"
+	sleep 5
+	systemctl restart olcrtc-canary
+	echo 0 > "$FAILS_FILE"
+elif [ "$fails" -eq 2 ]; then
+	log "restarting the canary"
+	systemctl restart olcrtc-canary
+fi

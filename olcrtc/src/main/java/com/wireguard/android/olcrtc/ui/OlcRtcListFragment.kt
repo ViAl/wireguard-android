@@ -134,7 +134,8 @@ class OlcRtcListFragment : Fragment() {
 
         // Room + client summary
         row.addView(TextView(ctx).apply {
-            text = "Room: ${OlcRtcTunnelSpec.redact(config.roomId)} · Client: ${config.clientId}"
+            text = "Room: ${OlcRtcTunnelSpec.redact(config.roomId)} · Client: ${config.clientId}" +
+                if (config.subscriptionUrl != null) " · rotating" else ""
             textSize = 11f
             setTextColor(0xFF888888.toInt())
         })
@@ -265,6 +266,7 @@ class OlcRtcListFragment : Fragment() {
                 appendLine("Transport: ${finalConfig.transport}")
                 appendLine("Room: ${finalConfig.roomId}")
                 appendLine("Client: ${finalConfig.clientId}")
+                if (finalConfig.subscriptionUrl != null) appendLine("Room rotation: on (subscription)")
                 if (parsed.payload.isNotEmpty()) {
                     append("Payload: ${parsed.payload}")
                 }

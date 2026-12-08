@@ -59,6 +59,73 @@ object Socks5Probe {
         return Result(false, failures.joinToString("; "))
     }
 
+    /** A SOCKS handshake step failed; [message] is a short human-readable detail. */
+    class TunnelException(message: String) : java.io.IOException(message)
+
+    /**
+     * Opens a TCP stream to [target] through the local SOCKS5 listener on [socksPort].
+     * The returned socket is past CONNECT and ready for application data; the caller closes it.
+     */
+    fun openTunnel(
+        socksPort: Int,
+        user: String?,
+        pass: String?,
+        target: Target,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+    ): Socket {
+        val sock = Socket()
+        try {
+            sock.connect(InetSocketAddress("127.0.0.1", socksPort), connectTimeoutMs)
+            sock.soTimeout = readTimeoutMs
+            handshake(sock, user, pass, target)
+            return sock
+        } catch (e: Exception) {
+            runCatching { sock.close() }
+            throw e
+        }
+    }
+
+    private fun handshake(sock: Socket, user: String?, pass: String?, target: Target) {
+        val out = sock.getOutputStream()
+        val inp = sock.getInputStream()
+
+        // ── Greeting ──
+        val withAuth = !user.isNullOrEmpty()
+        if (withAuth) out.write(byteArrayOf(0x05, 0x02, 0x00, 0x02)) else out.write(byteArrayOf(0x05, 0x01, 0x00))
+        out.flush()
+        val greet = readExactly(inp, 2) ?: throw TunnelException("EOF in greeting")
+        if (greet[0] != 0x05.toByte()) throw TunnelException("bad SOCKS version ${greet[0].toInt() and 0xFF}")
+        when (greet[1].toInt() and 0xFF) {
+            0x00 -> Unit
+            0x02 -> {
+                if (!withAuth) throw TunnelException("server requires username/password")
+                val u = user!!.toByteArray()
+                val p = (pass ?: "").toByteArray()
+                if (u.size > 255 || p.size > 255) throw TunnelException("credentials too long")
+                out.write(byteArrayOf(0x01, u.size.toByte()) + u + byteArrayOf(p.size.toByte()) + p)
+                out.flush()
+                val authResp = readExactly(inp, 2) ?: throw TunnelException("EOF in auth")
+                if (authResp[1] != 0x00.toByte()) throw TunnelException("SOCKS auth rejected")
+            }
+            else -> throw TunnelException("no acceptable auth method")
+        }
+
+        // ── CONNECT ──
+        out.write(buildConnectRequest(target))
+        out.flush()
+        val hdr = readExactly(inp, 4) ?: throw TunnelException("EOF in CONNECT reply")
+        val rep = hdr[1].toInt() and 0xFF
+        if (rep != 0x00) throw TunnelException("REP=$rep (${REP_CODES[rep] ?: "unknown"})")
+        val addrLen = when (hdr[3].toInt() and 0xFF) {
+            0x01 -> 4
+            0x04 -> 16
+            0x03 -> (inp.read().takeIf { it >= 0 } ?: throw TunnelException("EOF in BND.ADDR"))
+            else -> throw TunnelException("bad ATYP in reply")
+        }
+        readExactly(inp, addrLen + 2) ?: throw TunnelException("EOF in BND.ADDR")
+    }
+
     fun probeOne(
         socksPort: Int,
         user: String?,
@@ -68,47 +135,9 @@ object Socks5Probe {
         readTimeoutMs: Int,
     ): Result {
         return try {
-            Socket().use { sock ->
-                sock.connect(InetSocketAddress("127.0.0.1", socksPort), connectTimeoutMs)
-                sock.soTimeout = readTimeoutMs
+            openTunnel(socksPort, user, pass, target, connectTimeoutMs, readTimeoutMs).use { sock ->
                 val out = sock.getOutputStream()
                 val inp = sock.getInputStream()
-
-                // ── Greeting ──
-                val withAuth = !user.isNullOrEmpty()
-                if (withAuth) out.write(byteArrayOf(0x05, 0x02, 0x00, 0x02)) else out.write(byteArrayOf(0x05, 0x01, 0x00))
-                out.flush()
-                val greet = readExactly(inp, 2) ?: return Result(false, "EOF in greeting")
-                if (greet[0] != 0x05.toByte()) return Result(false, "bad SOCKS version ${greet[0].toInt() and 0xFF}")
-                when (greet[1].toInt() and 0xFF) {
-                    0x00 -> Unit
-                    0x02 -> {
-                        if (!withAuth) return Result(false, "server requires username/password")
-                        val u = user!!.toByteArray()
-                        val p = (pass ?: "").toByteArray()
-                        if (u.size > 255 || p.size > 255) return Result(false, "credentials too long")
-                        out.write(byteArrayOf(0x01, u.size.toByte()) + u + byteArrayOf(p.size.toByte()) + p)
-                        out.flush()
-                        val authResp = readExactly(inp, 2) ?: return Result(false, "EOF in auth")
-                        if (authResp[1] != 0x00.toByte()) return Result(false, "SOCKS auth rejected")
-                    }
-                    else -> return Result(false, "no acceptable auth method")
-                }
-
-                // ── CONNECT ──
-                out.write(buildConnectRequest(target))
-                out.flush()
-                val hdr = readExactly(inp, 4) ?: return Result(false, "EOF in CONNECT reply")
-                val rep = hdr[1].toInt() and 0xFF
-                if (rep != 0x00) return Result(false, "REP=$rep (${REP_CODES[rep] ?: "unknown"})")
-                val addrLen = when (hdr[3].toInt() and 0xFF) {
-                    0x01 -> 4
-                    0x04 -> 16
-                    0x03 -> (inp.read().takeIf { it >= 0 } ?: return Result(false, "EOF in BND.ADDR"))
-                    else -> return Result(false, "bad ATYP in reply")
-                }
-                readExactly(inp, addrLen + 2) ?: return Result(false, "EOF in BND.ADDR")
-
                 // ── HTTP over the tunnelled stream ──
                 out.write("GET / HTTP/1.0\r\nHost: ${target.host}\r\nConnection: close\r\n\r\n".toByteArray())
                 out.flush()
@@ -120,6 +149,8 @@ object Socks5Probe {
                     Result(false, "no HTTP reply after CONNECT")
                 }
             }
+        } catch (e: TunnelException) {
+            Result(false, e.message ?: "SOCKS error")
         } catch (e: java.net.SocketTimeoutException) {
             Result(false, "timeout")
         } catch (e: Exception) {

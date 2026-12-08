@@ -1,0 +1,17 @@
+[Unit]
+Description=olcrtc subscription on 127.0.0.1 (reachable through the tunnel only)
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 -m http.server 8899 --bind 127.0.0.1 --directory /var/lib/olcrtc-rot/www
+Restart=always
+RestartSec=5
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=100M
+
+[Install]
+WantedBy=multi-user.target

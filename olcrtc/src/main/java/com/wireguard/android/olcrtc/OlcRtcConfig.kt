@@ -32,7 +32,13 @@ data class OlcRtcConfig(
      * (see [OlcRtcTunnelSpec.TUN_IPV6]) so it can never leak around the tunnel;
      * the olcrtc server cannot carry IPv6, so apps fall back to IPv4.
      */
-    val routeAllIpv6: Boolean = false
+    val routeAllIpv6: Boolean = false,
+    /**
+     * Optional olcrtc subscription (docs/sub.md) that announces the server's current rooms.
+     * While connected the service re-reads it through the tunnel and follows room rotation;
+     * `http://127.0.0.1:…` URLs therefore address the exit node itself.
+     */
+    val subscriptionUrl: String? = null,
 ) {
     companion object {
         const val MAX_NAME_LENGTH = 15
@@ -73,6 +79,11 @@ data class OlcRtcConfig(
             if (config.socksPort !in 1024..65535) return "Port must be between 1024-65535"
             if (config.vp8Fps !in 1..120) return "FPS must be 1-120"
             if (config.vp8BatchSize !in 1..256) return "Batch size must be 1-256"
+            config.subscriptionUrl?.let { url ->
+                if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                    return "Subscription URL must start with http:// or https://"
+                }
+            }
             return null
         }
     }

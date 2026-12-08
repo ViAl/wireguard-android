@@ -1,0 +1,6 @@
+[Unit]
+Description=Rotate the olcrtc Jazz room
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/olcrtc-rotate rotate

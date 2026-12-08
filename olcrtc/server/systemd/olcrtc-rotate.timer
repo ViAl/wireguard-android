@@ -1,0 +1,10 @@
+[Unit]
+Description=Rotate the olcrtc Jazz room once a day
+
+[Timer]
+OnCalendar=*-*-* 04:00:00
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,141 @@
+#!/bin/bash
+# olcrtc-rotate: SberJazz room rotation for an olcrtc exit node.
+#
+# Two server slots (olcrtc-jazz@a / olcrtc-jazz@b) take turns. A rotation creates a fresh Jazz
+# room in the idle slot, makes it the active one, keeps the old room alive for $GRACE so clients
+# can move over, then retires it. The current rooms are published as an olcrtc subscription
+# (docs/sub.md format) on 127.0.0.1 only: clients fetch it *through the tunnel*, so the file with
+# the shared key is never exposed to the internet.
+#
+#   olcrtc-rotate init      adopt JAZZ_ROOM from olcrtc.env as slot "a" (no new room)
+#   olcrtc-rotate rotate    create a new room in the idle slot and switch to it
+#   olcrtc-rotate retire S  stop slot S (scheduled by rotate after $GRACE)
+#   olcrtc-rotate publish   rewrite the subscription from the running slots
+#   olcrtc-rotate share     print the olcrtc:// link (with subscription) to import in the app
+#   olcrtc-rotate status
+set -euo pipefail
+
+CONF=/etc/olcrtc/rotate.conf
+ENV=/etc/olcrtc/olcrtc.env
+STATE=/var/lib/olcrtc-rot
+WWW=$STATE/www
+
+# shellcheck disable=SC1090
+. "$ENV"
+[ -f "$CONF" ] && . "$CONF"
+BIN=${BIN:-/usr/local/bin/olcrtc}
+GRACE=${GRACE:-12h}
+REFRESH=${REFRESH:-10m}
+SUB_PORT=${SUB_PORT:-8899}
+SUB_NAME=${SUB_NAME:-olcrtc}
+DNS=${DNS:-1.1.1.1:53}
+: "${CLIENT_ID:?CLIENT_ID missing in $ENV}" "${KEY:?KEY missing in $ENV}" "${SUB_TOKEN:?SUB_TOKEN missing in $CONF}"
+
+log() { echo "olcrtc-rotate: $*" >&2; logger -t olcrtc-rotate -- "$*" 2>/dev/null || true; }
+other() { [ "$1" = a ] && echo b || echo a; }
+active() { cat "$STATE/active" 2>/dev/null || true; }
+slot_room() { sed -n 's/^JAZZ_ROOM=//p' "$STATE/slot-$1.env" 2>/dev/null || true; }
+slot_running() { systemctl is-active --quiet "olcrtc-jazz@$1"; }
+uri() { echo "olcrtc://jazz?datachannel@$1#$KEY%$CLIENT_ID"; }
+sub_url() { echo "http://127.0.0.1:$SUB_PORT/$SUB_TOKEN.txt"; }
+
+create_room() {
+	# "-id any" makes the server create a room and log "Jazz room created: <id>:<password>".
+	local line
+	line=$(timeout 45 "$BIN" -mode srv -link direct -carrier jazz -transport datachannel -id any \
+		-client-id "$CLIENT_ID" -key "$KEY" -dns "$DNS" -data /var/lib/olcrtc 2>&1 |
+		grep -m1 -o 'Jazz room created: [^ ]*' || true)
+	[ -n "$line" ] || { log "could not create a Jazz room"; return 1; }
+	echo "${line#Jazz room created: }"
+}
+
+publish() {
+	mkdir -p "$WWW"
+	chmod 755 "$STATE" "$WWW"
+	[ -f "$WWW/index.html" ] || : > "$WWW/index.html" # no directory listing
+	echo ok > "$WWW/health.txt"
+	chmod 644 "$WWW/index.html" "$WWW/health.txt" # olcrtc-sub runs as a dynamic user
+	local a tmp
+	a=$(active)
+	tmp=$(mktemp "$WWW/.sub.XXXXXX")
+	{
+		echo "#name: $SUB_NAME"
+		echo "#update: $(date +%s)"
+		echo "#refresh: $REFRESH"
+		echo
+		# Newest room first: the app moves to the first entry that matches its key/client.
+		if [ -n "$a" ] && [ -n "$(slot_room "$a")" ]; then uri "$(slot_room "$a")"; fi
+		local o
+		o=$(other "${a:-b}")
+		if [ -n "$a" ] && slot_running "$o" && [ -n "$(slot_room "$o")" ]; then uri "$(slot_room "$o")"; fi
+	} > "$tmp"
+	chmod 644 "$tmp"
+	mv -f "$tmp" "$WWW/$SUB_TOKEN.txt"
+	# The canary follows the active room.
+	if [ -n "$a" ]; then
+		printf 'JAZZ_ROOM=%s\n' "$(slot_room "$a")" > "$STATE/active.env.tmp"
+		chmod 600 "$STATE/active.env.tmp"
+		mv -f "$STATE/active.env.tmp" "$STATE/active.env"
+	fi
+}
+
+start_slot() { # slot room
+	printf 'JAZZ_ROOM=%s\n' "$2" > "$STATE/slot-$1.env"
+	chmod 600 "$STATE/slot-$1.env"
+	systemctl restart "olcrtc-jazz@$1"
+	sleep 5
+	slot_running "$1" || { log "olcrtc-jazz@$1 failed to start"; return 1; }
+}
+
+cmd=${1:-status}
+mkdir -p "$STATE"
+chmod 755 "$STATE"
+case "$cmd" in
+init)
+	[ -z "$(active)" ] || { log "already initialised (active slot $(active))"; exit 0; }
+	[ -n "${JAZZ_ROOM:-}" ] || { log "no JAZZ_ROOM in $ENV, creating a room"; JAZZ_ROOM=$(create_room); }
+	start_slot a "$JAZZ_ROOM"
+	echo a > "$STATE/active"
+	publish
+	systemctl restart olcrtc-canary 2>/dev/null || true
+	log "initialised: slot a"
+	;;
+rotate)
+	old=$(active)
+	new=$(other "${old:-b}")
+	room=$(create_room)
+	start_slot "$new" "$room"
+	echo "$new" > "$STATE/active"
+	publish
+	systemctl restart olcrtc-canary 2>/dev/null || true
+	if [ -n "$old" ]; then
+		systemctl stop "olcrtc-retire-$old.timer" "olcrtc-retire-$old.service" 2>/dev/null || true
+		systemctl reset-failed "olcrtc-retire-$old.service" 2>/dev/null || true
+		systemd-run --quiet --unit "olcrtc-retire-$old" --on-active="$GRACE" "$(readlink -f "$0")" retire "$old"
+	fi
+	log "rotated: active slot $new, old slot ${old:-none} retires in $GRACE"
+	;;
+retire)
+	s=${2:?slot}
+	[ "$s" != "$(active)" ] || { log "refusing to retire the active slot $s"; exit 1; }
+	systemctl stop "olcrtc-jazz@$s" || true
+	rm -f "$STATE/slot-$s.env"
+	publish
+	log "retired slot $s"
+	;;
+publish) publish ;;
+share)
+	a=$(active)
+	[ -n "$a" ] || { log "not initialised"; exit 1; }
+	echo "olcrtc://jazz?datachannel<sub=$(sub_url)>@$(slot_room "$a")#$KEY%$CLIENT_ID"
+	;;
+status)
+	echo "active: $(active)"
+	for s in a b; do
+		r=$(slot_room "$s")
+		printf 'slot %s: %s room=%s\n' "$s" "$(systemctl is-active "olcrtc-jazz@$s" 2>/dev/null || true)" "${r%%:*}:***"
+	done
+	echo "subscription: $(sub_url) (reachable through the tunnel only)"
+	;;
+*) sed -n '2,20p' "$0"; exit 2 ;;
+esac

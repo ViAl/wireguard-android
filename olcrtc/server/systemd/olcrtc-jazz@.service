@@ -1,0 +1,24 @@
+[Unit]
+Description=olcrtc exit node on SberJazz + datachannel (rotation slot %i)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+# Only slots that hold a room (written by olcrtc-rotate) run; retiring a slot removes the file.
+ConditionPathExists=/var/lib/olcrtc-rot/slot-%i.env
+
+[Service]
+EnvironmentFile=/etc/olcrtc/olcrtc.env
+EnvironmentFile=/var/lib/olcrtc-rot/slot-%i.env
+ExecStart=/usr/local/bin/olcrtc -mode srv -link direct -carrier jazz -transport datachannel \
+  -id ${JAZZ_ROOM} -client-id ${CLIENT_ID} -key ${KEY} -dns ${DNS} -data /var/lib/olcrtc
+Restart=always
+RestartSec=5
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=500M
+
+[Install]
+WantedBy=multi-user.target

@@ -91,6 +91,22 @@ class OlcRtcVpnService : VpnService() {
     private var reconnectAttempt = 0
     @Volatile private var waitingForNetwork = false
     @Volatile private var healthThread: Thread? = null
+
+    // ── Room rotation (subscription) ──
+    /** Room the Go client joins; starts as the config's room and follows the subscription. */
+    @Volatile private var activeRoomId: String? = null
+    /** Last subscription read for the current config (from the cache file or the network). */
+    @Volatile private var subscription: OlcRtcSubscription? = null
+    @Volatile private var subscriptionThread: Thread? = null
+    /** Stall-triggered reconnects in a row; a stuck room is abandoned after a few. */
+    @Volatile private var stallReconnects = 0
+    /** Rooms tried after the startup probe failed in the current session. */
+    @Volatile private var startupFailovers = 0
+    /**
+     * Room we failed over away from, with the subscription's `#update` at that time: a refresh
+     * must not send us straight back there unless the server has republished since.
+     */
+    @Volatile private var abandonedRoom: Pair<String, Long?>? = null
     @Volatile private var probeSessionId = 0L
 
     // ── Network monitoring ──
@@ -147,6 +163,7 @@ class OlcRtcVpnService : VpnService() {
         const val EXTRA_CONFIG_ROUTE_ALL_IPV6 = "olcrtc_route_all_ipv6"
         const val EXTRA_CONFIG_SOCKS_USER = "olcrtc_socks_user"
         const val EXTRA_CONFIG_SOCKS_PASS = "olcrtc_socks_pass"
+        const val EXTRA_CONFIG_SUBSCRIPTION = "olcrtc_subscription"
 
         const val NOTIFICATION_CHANNEL_ID = "olcrtc_vpn"
         const val FOREGROUND_SERVICE_ID = 1001
@@ -198,6 +215,10 @@ class OlcRtcVpnService : VpnService() {
         private const val NETWORK_SWITCH_DEBOUNCE_MS = 2_000L
         private const val PROCESS_KILL_DELAY_MS = 1_000L
         private const val TUN2SOCKS_JOIN_MS = 3_000L
+        private const val SUB_FIRST_FETCH_DELAY_MS = 5_000L
+        private const val SUB_RETRY_MS = 60_000L
+        /** Failed reconnect attempts (or stall reconnects) before trying another subscribed room. */
+        private const val FAILURES_BEFORE_ROOM_FAILOVER = 2
     }
 
     // ───────────────────────────── lifecycle ─────────────────────────────
@@ -319,6 +340,16 @@ class OlcRtcVpnService : VpnService() {
     private fun onStartVpn(config: OlcRtcConfig) {
         val gen = sessionGen.incrementAndGet()
         currentConfig = config
+        stallReconnects = 0
+        startupFailovers = 0
+        abandonedRoom = null
+        subscription = config.subscriptionUrl?.let { loadCachedSubscription(config) }
+        // The cached subscription may already know a newer room (rotated while we were away).
+        activeRoomId = subscription?.roomsFor(config)?.firstOrNull() ?: config.roomId
+        if (activeRoomId != config.roomId) {
+            Log.i(TAG, "Using room ${OlcRtcTunnelSpec.redact(activeRoomId!!)} from the cached subscription")
+            persistRoom(config, activeRoomId!!)
+        }
         initPhase = true
         phase = PHASE_STARTING
         Log.d(
@@ -392,10 +423,12 @@ class OlcRtcVpnService : VpnService() {
             Mobile.setDNS(config.dnsServer)
             Mobile.setVP8Options(config.vp8Fps.toLong(), config.vp8BatchSize.toLong())
             Mobile.setDebug(false)
+            val room = activeRoomId ?: config.roomId
+            Log.d(TAG, "Go client joining room ${OlcRtcTunnelSpec.redact(room)}")
             Mobile.startWithTransport(
                 config.carrier,
                 config.transport,
-                config.roomId,
+                room,
                 config.clientId,
                 config.keyHex,
                 config.socksPort.toLong(),
@@ -566,6 +599,26 @@ class OlcRtcVpnService : VpnService() {
                 }
             }
             if (mySession != probeSessionId) return@Thread
+            // The saved room may have been retired while we were offline: try the others
+            // listed in the cached subscription before giving up.
+            val roomCount = subscription?.roomsFor(config)?.size ?: 0
+            if (startupFailovers < roomCount - 1 && failoverRoom(config, "startup probe failed")) {
+                startupFailovers++
+                goExecutor.execute {
+                    if (mySession != probeSessionId || stopInProgress) return@execute
+                    try {
+                        stopGoClient()
+                        startGoClient(config)
+                        if (mySession == probeSessionId && !stopInProgress) startE2eProbe(config)
+                    } catch (e: Throwable) {
+                        if (mySession != probeSessionId || stopInProgress) return@execute
+                        val reason = "OlcRTC session failed to start: ${e.message ?: e.javaClass.simpleName}"
+                        sendStatus(MSG_ERROR, reason)
+                        stopVpn(reason)
+                    }
+                }
+                return@Thread
+            }
             val reason = "Server is not reachable through OlcRTC ($lastDetail)"
             sendStatus(MSG_PROBE_FAILURE, reason)
             stopVpn(reason)
@@ -580,6 +633,7 @@ class OlcRtcVpnService : VpnService() {
             sendStatus(MSG_PROBE_SUCCESS)
             registerNetworkCallback()
             startHealthMonitor()
+            startSubscriptionRefresher()
         }
     }
 
@@ -632,8 +686,15 @@ class OlcRtcVpnService : VpnService() {
                 }
                 if (r.success) {
                     stallFailures = 0
+                    stallReconnects = 0
                 } else if (++stallFailures >= STALL_PROBE_FAILURES_BEFORE_RECONNECT) {
                     stallFailures = 0
+                    // Joining a room always "works"; a room the server has left only shows up
+                    // as a stall that reconnecting does not cure. Move on to another room then.
+                    if (++stallReconnects > FAILURES_BEFORE_ROOM_FAILOVER) {
+                        stallReconnects = 0
+                        failoverRoom(config, "tunnel keeps stalling")
+                    }
                     requestReconnect("Tunnel stalled (${r.detail})")
                 }
             }
@@ -700,11 +761,112 @@ class OlcRtcVpnService : VpnService() {
             updateNotification(config.name, "VPN is active")
         } catch (e: Throwable) {
             if (stopInProgress) return
+            if (attempt % FAILURES_BEFORE_ROOM_FAILOVER == 0) failoverRoom(config, "reconnect keeps failing")
             val delay = OlcRtcTunnelSpec.reconnectDelayMs(attempt)
             Log.w(TAG, "Reconnect attempt $attempt failed: ${e.message}; next in ${delay}ms")
             sendStatus(MSG_RECONNECTING, "Retrying in ${delay / 1000}s: ${e.message ?: e.javaClass.simpleName}")
             scheduleReconnectAttempt(delay)
         }
+    }
+
+    // ───────────────────────────── room rotation ─────────────────────────────
+
+    /**
+     * Polls the config's subscription through the tunnel itself (the server publishes it on
+     * its loopback, reachable only via the olcrtc exit) and moves to the newest room it lists.
+     */
+    private fun startSubscriptionRefresher() {
+        val config = currentConfig ?: return
+        val url = config.subscriptionUrl ?: return
+        if (subscriptionThread?.isAlive == true) return
+        subscriptionThread = Thread {
+            var delay = SUB_FIRST_FETCH_DELAY_MS
+            while (!stopInProgress && currentConfig === config) {
+                try {
+                    Thread.sleep(delay)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                if (stopInProgress || currentConfig !== config) break
+                if (phase != PHASE_CONNECTED) {
+                    delay = SUB_RETRY_MS // the tunnel is down; the reconnect logic owns the room now
+                    continue
+                }
+                delay = try {
+                    val text = fetchSubscription(config, url)
+                    val sub = OlcRtcSubscription.parse(text)
+                    if (currentConfig === config && !stopInProgress) onSubscriptionFetched(config, sub, text)
+                    OlcRtcSubscription.effectiveRefreshMs(sub)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Subscription refresh failed: ${e.message ?: e.javaClass.simpleName}")
+                    SUB_RETRY_MS
+                }
+            }
+        }.apply { isDaemon = true; name = "OlcRTC-Subscription" }
+        subscriptionThread!!.start()
+    }
+
+    private fun fetchSubscription(config: OlcRtcConfig, url: String): String =
+        if (url.startsWith("http://", ignoreCase = true)) {
+            OlcRtcSubscriptionFetcher.fetchViaSocks(url, config.socksPort, config.socksUser, config.socksPass)
+        } else {
+            OlcRtcSubscriptionFetcher.fetchDirect(url)
+        }
+
+    private fun onSubscriptionFetched(config: OlcRtcConfig, sub: OlcRtcSubscription, text: String) {
+        val rooms = sub.roomsFor(config)
+        if (rooms.isEmpty()) {
+            Log.w(TAG, "Subscription lists no room for this config (key/client mismatch?); keeping the current room")
+            return
+        }
+        subscription = sub
+        saveCachedSubscription(config, text)
+        val abandoned = abandonedRoom
+        val target = rooms.firstOrNull { !(abandoned != null && it == abandoned.first && sub.updatedAtEpochSec == abandoned.second) }
+            ?: rooms.first()
+        val current = activeRoomId ?: config.roomId
+        if (target == current) return
+        Log.i(TAG, "Subscription moved the room: ${OlcRtcTunnelSpec.redact(current)} → ${OlcRtcTunnelSpec.redact(target)}")
+        activeRoomId = target
+        persistRoom(config, target)
+        requestReconnect("Room rotated")
+    }
+
+    /** Point [activeRoomId] at the next room of the subscription. Returns false if there is none. */
+    private fun failoverRoom(config: OlcRtcConfig, why: String): Boolean {
+        val sub = subscription ?: return false
+        val current = activeRoomId ?: config.roomId
+        val next = sub.nextRoomAfter(config, current) ?: return false
+        Log.w(TAG, "Switching room ${OlcRtcTunnelSpec.redact(current)} → ${OlcRtcTunnelSpec.redact(next)}: $why")
+        abandonedRoom = current to sub.updatedAtEpochSec
+        activeRoomId = next
+        persistRoom(config, next)
+        return true
+    }
+
+    private fun subscriptionCacheFile(config: OlcRtcConfig): File {
+        val safe = config.name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(64)
+        return File(filesDir, "olcrtc_sub_${safe}_${config.name.hashCode().toUInt().toString(16)}.txt")
+    }
+
+    private fun loadCachedSubscription(config: OlcRtcConfig): OlcRtcSubscription? = runCatching {
+        val f = subscriptionCacheFile(config)
+        if (f.exists()) OlcRtcSubscription.parse(f.readText()) else null
+    }.onFailure { Log.w(TAG, "Cached subscription unreadable", it) }.getOrNull()
+
+    private fun saveCachedSubscription(config: OlcRtcConfig, text: String) {
+        runCatching {
+            val f = subscriptionCacheFile(config)
+            val tmp = File(f.path + ".tmp")
+            tmp.writeText(text)
+            if (!tmp.renameTo(f)) { f.delete(); tmp.renameTo(f) }
+        }.onFailure { Log.w(TAG, "Saving the subscription cache failed", it) }
+    }
+
+    /** Remember the room in the saved config so the UI and the next start use it. */
+    private fun persistRoom(config: OlcRtcConfig, roomId: String) {
+        runCatching { OlcRtcConfigStore(applicationContext).updateRoom(config.name, roomId) }
+            .onFailure { Log.w(TAG, "Saving the new room failed", it) }
     }
 
     // ───────────────────────────── network monitoring ─────────────────────────────
@@ -815,6 +977,8 @@ class OlcRtcVpnService : VpnService() {
         tunSession++
         healthThread?.interrupt()
         healthThread = null
+        subscriptionThread?.interrupt()
+        subscriptionThread = null
         synchronized(reconnectLock) {
             reconnectFuture?.cancel(false)
             reconnectFuture = null
@@ -908,6 +1072,7 @@ class OlcRtcVpnService : VpnService() {
             routeAllIpv6 = intent.getBooleanExtra(EXTRA_CONFIG_ROUTE_ALL_IPV6, defaults.routeAllIpv6),
             socksUser = intent.getStringExtra(EXTRA_CONFIG_SOCKS_USER)?.takeIf { it.isNotEmpty() },
             socksPass = intent.getStringExtra(EXTRA_CONFIG_SOCKS_PASS),
+            subscriptionUrl = intent.getStringExtra(EXTRA_CONFIG_SUBSCRIPTION)?.takeIf { it.isNotBlank() },
         )
     }
 

@@ -134,6 +134,16 @@ object OlcRtcUriParser {
      */
     fun applyPayload(config: OlcRtcConfig, parsed: ParsedUri): OlcRtcConfig {
         if (parsed.payload.isEmpty()) return config
+        // `sub=<url>` is transport-independent: where to re-read the server's rooms.
+        val withSub = parsed.payload["sub"]
+            ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+            ?.takeIf { it.isNotBlank() }
+            ?.let { config.copy(subscriptionUrl = it) }
+            ?: config
+        return applyTransportPayload(withSub, parsed)
+    }
+
+    private fun applyTransportPayload(config: OlcRtcConfig, parsed: ParsedUri): OlcRtcConfig {
         when (parsed.transport) {
             "seichannel", "videochannel" -> {
                 // Parse but log that these are not configurable yet

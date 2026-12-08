@@ -45,6 +45,28 @@ data class OlcRtcSubscription(
         return candidates.firstOrNull { it.name == config.name } ?: candidates.firstOrNull()
     }
 
+    /**
+     * Rooms usable with [config]'s carrier, transport, client ID and key, in publisher order
+     * (olcrtc-rotate lists the newest room first, then the one being retired).
+     */
+    fun roomsFor(config: OlcRtcConfig): List<String> = entries
+        .filter {
+            it.uri.carrier == config.carrier &&
+                it.uri.transport == config.transport &&
+                it.uri.clientId == config.clientId &&
+                it.uri.keyHex.equals(config.keyHex, ignoreCase = true)
+        }
+        .map { it.uri.roomId }
+        .distinct()
+
+    /** The room to try after [current] failed: the next usable one, cycling; null if none. */
+    fun nextRoomAfter(config: OlcRtcConfig, current: String): String? {
+        val rooms = roomsFor(config)
+        if (rooms.isEmpty() || rooms == listOf(current)) return null
+        val idx = rooms.indexOf(current)
+        return rooms[(idx + 1) % rooms.size]
+    }
+
     companion object {
         /** Clamp for `#refresh:` so a bad publisher cannot make the phone poll constantly. */
         const val MIN_REFRESH_MS = 60_000L

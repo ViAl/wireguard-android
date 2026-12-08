@@ -36,7 +36,8 @@ class OlcRtcConfigStore(private val appContext: Context) {
                         AppRoutingMode.valueOf(obj.optString("appRoutingMode", "ALL_APPS"))
                     } catch (_: Exception) { AppRoutingMode.ALL_APPS },
                     routeAllIpv4 = obj.optBoolean("routeAllIpv4", true),
-                    routeAllIpv6 = obj.optBoolean("routeAllIpv6", false)
+                    routeAllIpv6 = obj.optBoolean("routeAllIpv6", false),
+                    subscriptionUrl = optStringOrNull(obj, "subscriptionUrl"),
                 ))
             }
             result
@@ -51,6 +52,14 @@ class OlcRtcConfigStore(private val appContext: Context) {
         val idx = configs.indexOfFirst { it.name == config.name }
         if (idx >= 0) configs[idx] = config else configs.add(config)
         writeAll(configs)
+    }
+
+    /** Remembers a rotated room for [name]; other fields are left as the user saved them. */
+    fun updateRoom(name: String, roomId: String) {
+        val configs = loadAll()
+        val idx = configs.indexOfFirst { it.name == name }
+        if (idx < 0 || configs[idx].roomId == roomId) return
+        writeAll(configs.toMutableList().also { it[idx] = it[idx].copy(roomId = roomId) })
     }
 
     fun delete(name: String) {
@@ -79,6 +88,7 @@ class OlcRtcConfigStore(private val appContext: Context) {
                     put("appRoutingMode", c.appRoutingMode.name)
                     put("routeAllIpv4", c.routeAllIpv4)
                     put("routeAllIpv6", c.routeAllIpv6)
+                    if (c.subscriptionUrl != null) put("subscriptionUrl", c.subscriptionUrl)
                 })
             }
             configFile.parentFile?.mkdirs()

@@ -283,6 +283,7 @@ class OlcRtcTransport(private val appContext: Context) {
             putExtra(OlcRtcVpnService.EXTRA_CONFIG_ROUTE_ALL_IPV6, config.routeAllIpv6)
             config.socksUser?.let { putExtra(OlcRtcVpnService.EXTRA_CONFIG_SOCKS_USER, it) }
             config.socksPass?.let { putExtra(OlcRtcVpnService.EXTRA_CONFIG_SOCKS_PASS, it) }
+            config.subscriptionUrl?.let { putExtra(OlcRtcVpnService.EXTRA_CONFIG_SUBSCRIPTION, it) }
             putExtra(OlcRtcVpnService.EXTRA_REPLY_TO, replyMessenger)
         }
 
