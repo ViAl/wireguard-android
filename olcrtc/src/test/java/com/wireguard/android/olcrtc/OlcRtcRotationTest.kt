@@ -188,6 +188,24 @@ class OlcRtcRotationTest {
     }
 
     @Test
+    fun `fetchDirect reads plain http mirrors over a raw socket`() {
+        val beacon = OlcRtcBeacon.encrypt("#update: 5\nolcrtc://jazz?datachannel@new#$key%phone\n", key)
+        var request = ""
+        thread(isDaemon = true) {
+            server.accept().use { s ->
+                val inp = s.getInputStream()
+                val req = StringBuilder()
+                while (!req.endsWith("\r\n\r\n")) req.append(inp.read().toChar())
+                request = req.toString()
+                s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n$beacon\n".toByteArray())
+            }
+        }
+        val raw = OlcRtcSubscriptionFetcher.fetchDirect("http://127.0.0.1:${server.localPort}/b/x.txt", 5_000)
+        assertTrue(request, request.startsWith("GET /b/x.txt HTTP/1.0\r\n"))
+        assertEquals(listOf("new"), OlcRtcSubscription.parse(OlcRtcBeacon.unwrap(raw, key)).roomsFor(config()))
+    }
+
+    @Test
     fun `fetchViaSocks refuses https`() {
         assertThrowsIo(null) { OlcRtcSubscriptionFetcher.fetchViaSocks("https://x/y", server.localPort, null, null) }
     }

@@ -222,7 +222,7 @@ class OlcRtcVpnService : VpnService() {
         private const val FAILURES_BEFORE_ROOM_FAILOVER = 2
         private const val PUBLIC_FETCH_TIMEOUT_MS = 6_000
         /** Public mirrors are asked at most this often (failover, reconnect, startup). */
-        private const val PUBLIC_FETCH_MIN_INTERVAL_MS = 60_000L
+        private const val PUBLIC_FETCH_MIN_INTERVAL_MS = 20_000L
         /** At startup, a cached subscription older than this is refreshed from the mirrors first. */
         private const val STARTUP_REFRESH_AGE_MS = 10 * 60_000L
         private const val MAX_STARTUP_FAILOVERS = 2
@@ -845,6 +845,11 @@ class OlcRtcVpnService : VpnService() {
                 } else {
                     lastPublicFetchMs = System.currentTimeMillis()
                     OlcRtcSubscriptionFetcher.fetchDirect(url, PUBLIC_FETCH_TIMEOUT_MS)
+                }
+                // A plain-HTTP mirror could be tampered with on the way: only a beacon, which is
+                // authenticated with the shared key, is trusted from one.
+                if (!inTunnel && url.startsWith("http://", ignoreCase = true) && !OlcRtcBeacon.isBeacon(raw)) {
+                    throw java.io.IOException("plain http:// mirrors must serve an encrypted beacon")
                 }
                 val text = OlcRtcBeacon.unwrap(raw, config.keyHex)
                 val sub = OlcRtcSubscription.parse(text)

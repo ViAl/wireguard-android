@@ -4,6 +4,8 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URI
 import java.net.URL
 
@@ -27,13 +29,14 @@ object OlcRtcSubscriptionFetcher {
         connectTimeoutMs: Int = 5_000,
         readTimeoutMs: Int = 20_000,
     ): String {
-        val uri = URI(url)
-        if (uri.scheme != "http") throw IOException("only http:// is fetched through the tunnel")
-        val host = uri.host ?: throw IOException("no host in $url")
-        val port = if (uri.port > 0) uri.port else 80
-        val path = (uri.rawPath?.ifEmpty { "/" } ?: "/") + (uri.rawQuery?.let { "?$it" } ?: "")
-        val target = Socks5Probe.Target(host, port, useIpv4Literal = IPV4.matches(host))
-        Socks5Probe.openTunnel(socksPort, user, pass, target, connectTimeoutMs, readTimeoutMs).use { sock ->
+        val req = HttpTarget.of(url)
+        val target = Socks5Probe.Target(req.host, req.port, useIpv4Literal = IPV4.matches(req.host))
+        Socks5Probe.openTunnel(socksPort, user, pass, target, connectTimeoutMs, readTimeoutMs).use { return req.exchange(it) }
+    }
+
+    /** Plain HTTP/1.0 GET over an already connected socket (tunnel or direct). */
+    private class HttpTarget(val host: String, val port: Int, val path: String) {
+        fun exchange(sock: Socket): String {
             val hostHeader = if (port == 80) host else "$host:$port"
             sock.getOutputStream().apply {
                 write("GET $path HTTP/1.0\r\nHost: $hostHeader\r\nUser-Agent: olcrtc-android\r\nConnection: close\r\n\r\n".toByteArray())
@@ -41,10 +44,33 @@ object OlcRtcSubscriptionFetcher {
             }
             return parseHttpResponse(readCapped(sock.getInputStream(), OlcRtcSubscription.MAX_SIZE_BYTES + 8 * 1024))
         }
+
+        companion object {
+            fun of(url: String): HttpTarget {
+                val uri = URI(url)
+                if (!uri.scheme.equals("http", ignoreCase = true)) throw IOException("only http:// is fetched over a raw socket")
+                val host = uri.host?.removeSurrounding("[", "]") ?: throw IOException("no host in URL")
+                val path = (uri.rawPath?.ifEmpty { "/" } ?: "/") + (uri.rawQuery?.let { "?$it" } ?: "")
+                return HttpTarget(host, if (uri.port > 0) uri.port else 80, path)
+            }
+        }
     }
 
-    /** Direct download (bypassing the tunnel); the :olcrtc process is excluded from the VPN. */
+    /**
+     * Direct download (bypassing the tunnel); this app is always outside its own VPN.
+     * `http://` goes over a raw socket: Android's cleartext policy blocks HttpURLConnection there,
+     * and plain HTTP is fine for a beacon (encrypted and authenticated). The caller must refuse
+     * anything but a beacon from an `http://` mirror.
+     */
     fun fetchDirect(url: String, timeoutMs: Int = 15_000): String {
+        if (url.startsWith("http://", ignoreCase = true)) {
+            val req = HttpTarget.of(url)
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress(req.host, req.port), timeoutMs)
+                sock.soTimeout = timeoutMs
+                return req.exchange(sock)
+            }
+        }
         val conn = URL(url).openConnection() as HttpURLConnection
         try {
             conn.connectTimeout = timeoutMs
