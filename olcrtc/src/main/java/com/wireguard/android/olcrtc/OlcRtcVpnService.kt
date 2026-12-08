@@ -64,7 +64,6 @@ class OlcRtcVpnService : VpnService() {
     @Volatile private var lastStartId = 0
     @Volatile private var phase = PHASE_IDLE
     @Volatile private var currentConfig: OlcRtcConfig? = null
-    @Volatile private var selfRoutedThroughVpn = true
     @Volatile private var tunSession = 0L
 
     // ── tun2socks ──
@@ -455,7 +454,7 @@ class OlcRtcVpnService : VpnService() {
             builder.addRoute("::", 0)
             builder.addDnsServer(OlcRtcTunnelSpec.DNS_ADDRESS)
             builder.addRoute(OlcRtcTunnelSpec.DNS_ADDRESS, 32)
-            selfRoutedThroughVpn = applyAppRouting(builder, config)
+            applyAppRouting(builder, config)
             primaryNetwork?.let { builder.setUnderlyingNetworks(arrayOf(it)) }
 
             startForegroundCompat(config.name, "Connecting…")
@@ -511,32 +510,28 @@ class OlcRtcVpnService : VpnService() {
      * Apply per-app routing. Packages that are not installed are skipped instead of
      * throwing NameNotFoundException.
      *
-     * @return whether this app's own traffic goes through the VPN (needed by the probe).
+     * This app itself is always kept out of the VPN. The Go client's WebRTC UDP sockets are
+     * not covered by VpnService.protect() (olcrtc only protects its TCP dialers), so if our UID
+     * were routed through the TUN, the media connection to the call server would be sucked into
+     * the tunnel it is supposed to carry and the link would die right after establish().
      */
-    private fun applyAppRouting(builder: Builder, config: OlcRtcConfig): Boolean {
-        return when (config.appRoutingMode) {
-            AppRoutingMode.ALL_APPS -> true
+    private fun applyAppRouting(builder: Builder, config: OlcRtcConfig) {
+        when (config.appRoutingMode) {
+            AppRoutingMode.ALL_APPS -> builder.addDisallowedApplication(packageName)
             AppRoutingMode.ONLY_SELECTED_APPS -> {
-                val added = config.includedApplications.count { pkg ->
+                val added = (config.includedApplications - packageName).count { pkg ->
                     runCatching { builder.addAllowedApplication(pkg) }
                         .onFailure { Log.w(TAG, "Skipping not-installed app $pkg") }
                         .isSuccess
                 }
-                if (added == 0) {
-                    // An allow-list with no valid entries would mean "all apps"; keep it to ourselves instead.
-                    Log.w(TAG, "No installed apps in the allow-list — routing only OlcRTC itself")
-                    builder.addAllowedApplication(packageName)
-                    true
-                } else {
-                    packageName in config.includedApplications
-                }
+                // An empty allow-list would mean "all apps", including this one.
+                check(added > 0) { "None of the selected apps is installed" }
             }
             AppRoutingMode.EXCLUDE_SELECTED_APPS -> {
-                config.excludedApplications.forEach { pkg ->
+                (config.excludedApplications + packageName).forEach { pkg ->
                     runCatching { builder.addDisallowedApplication(pkg) }
                         .onFailure { Log.w(TAG, "Skipping not-installed app $pkg") }
                 }
-                packageName !in config.excludedApplications
             }
         }
     }
@@ -545,8 +540,9 @@ class OlcRtcVpnService : VpnService() {
 
     /**
      * Startup data-path check: SOCKS5 CONNECT through the olcrtc listener (with auth if
-     * configured), then — when our own traffic is routed through the VPN — an HTTP request by
-     * domain name, which exercises TUN → mapdns → tun2socks → Go → server.
+     * configured) to real hosts, i.e. Go → call server → olcrtc server → internet.
+     * This app is excluded from its own VPN (see applyAppRouting), so it cannot test the
+     * TUN → tun2socks leg itself; the health monitor watches the tun2socks thread instead.
      * Failure stops the VPN rather than leaving a tunnel that blackholes traffic.
      */
     private fun startE2eProbe(config: OlcRtcConfig) {
@@ -561,21 +557,10 @@ class OlcRtcVpnService : VpnService() {
                 }
                 Log.d(TAG, "Probe $attempt/$maxAttempts SOCKS: ${socks.detail}")
                 if (socks.success) {
-                    if (!selfRoutedThroughVpn) {
-                        Log.d(TAG, "This app is not routed through the VPN — skipping HTTP-through-TUN check")
-                        onProbeSucceeded(mySession)
-                        return@Thread
-                    }
-                    val http = httpThroughVpnProbe()
-                    Log.d(TAG, "Probe $attempt/$maxAttempts HTTP via TUN: ${http.detail}")
-                    if (http.success) {
-                        onProbeSucceeded(mySession)
-                        return@Thread
-                    }
-                    lastDetail = http.detail
-                } else {
-                    lastDetail = socks.detail
+                    onProbeSucceeded(mySession)
+                    return@Thread
                 }
+                lastDetail = socks.detail
                 if (attempt < maxAttempts) {
                     try { Thread.sleep(3_000) } catch (_: InterruptedException) { return@Thread }
                 }
@@ -596,30 +581,6 @@ class OlcRtcVpnService : VpnService() {
             registerNetworkCallback()
             startHealthMonitor()
         }
-    }
-
-    /** HTTP by domain name from this process; goes through the VPN, so DNS is answered by mapdns. */
-    private fun httpThroughVpnProbe(): Socks5Probe.Result {
-        val urls = listOf("http://connectivitycheck.gstatic.com/generate_204", "http://example.com/")
-        val failures = mutableListOf<String>()
-        for (u in urls) {
-            try {
-                val conn = java.net.URL(u).openConnection() as java.net.HttpURLConnection
-                conn.connectTimeout = 10_000
-                conn.readTimeout = 10_000
-                conn.instanceFollowRedirects = false
-                try {
-                    val code = conn.responseCode
-                    if (code in 200..399) return Socks5Probe.Result(true, "HTTP $code from $u")
-                    failures += "$u: HTTP $code"
-                } finally {
-                    conn.disconnect()
-                }
-            } catch (e: Exception) {
-                failures += "$u: ${e.javaClass.simpleName}"
-            }
-        }
-        return Socks5Probe.Result(false, failures.joinToString("; "))
     }
 
     // ───────────────────────────── health & reconnect ─────────────────────────────

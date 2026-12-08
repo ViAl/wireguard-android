@@ -14,8 +14,13 @@ package com.wireguard.android.olcrtc
 object OlcRtcTunnelSpec {
     const val MTU = 1500
 
-    const val TUN_IPV4 = "10.0.2.1"
-    const val TUN_IPV4_PREFIX = 24
+    /**
+     * A /30 in 172.19.0.0/16, which home and mobile networks rarely use. The previous 10.0.2.0/24
+     * collided with the Android emulator LAN (gateway 10.0.2.2) and with some Wi-Fi networks:
+     * the /32 route to DNS_ADDRESS then hijacked the real gateway.
+     */
+    const val TUN_IPV4 = "172.19.0.1"
+    const val TUN_IPV4_PREFIX = 30
 
     /**
      * IPv6 is always captured into the TUN. The olcrtc server cannot carry IPv6
@@ -26,7 +31,7 @@ object OlcRtcTunnelSpec {
     const val TUN_IPV6_PREFIX = 64
 
     /** DNS server announced to the system; answered locally by hev mapdns. */
-    const val DNS_ADDRESS = "10.0.2.2"
+    const val DNS_ADDRESS = "172.19.0.2"
     const val DNS_PORT = 53
 
     /** Fake-IP pool for mapdns (RFC 2544 benchmarking range, never routed on the internet). */
