@@ -13,12 +13,16 @@ session per token and answers the sender's participant identity only (Jazz
 UserPacket destination_identities, field 6; the SFU stamps the sender's
 identity into field 5). Up/down messages use different AEAD associated data,
 so they can never be confused with each other or with legacy messages (no
-AD). The receiver echoes byte offsets as acks; the sender keeps a
-delay-based window in flight (grows while its own queue adds < 200 ms to the
-path's min RTT, shrinks above 400 ms; min RTT re-probed every 10 s).
+AD). The receiver echoes byte offsets as acks (an ack that does not end an
+in-flight message is stale and ignored); the sender keeps a delay-based
+window in flight: it grows while its own queue adds < 200 ms to the path's
+min RTT and the window is below 2x the delivered bytes per min RTT (averaged
+over ~2 s, because the SFU releases data and acks in bursts), and shrinks
+above 400 ms. The min RTT is re-probed every 10 s.
 
 Measured on the bench (4 parallel downloads + 1 KB probes): probes 1-3 s,
-none failed (legacy: 6-20 s, failures); bulk ~10% lower; upload 3-4 Mbit/s.
+none failed (legacy: 6-20 s, failures); bulk 1.6-2.8 Mbit/s (legacy 1-3);
+upload 3-4 Mbit/s. Android emulator: 2.8-3.9 Mbit/s down (legacy APK 1.6).
 Two v2 clients plus a legacy client in one room all work at once.
 
 Compatibility: a v2 server still serves one legacy client (unicast to the
@@ -462,10 +466,10 @@ index bbcbb9c..0242ac9 100644
 +}
 diff --git a/internal/muxconn/room.go b/internal/muxconn/room.go
 new file mode 100644
-index 0000000..63972d7
+index 0000000..d080d60
 --- /dev/null
 +++ b/internal/muxconn/room.go
-@@ -0,0 +1,508 @@
+@@ -0,0 +1,516 @@
 +package muxconn
 +
 +// Room protocol (wire v2): several clients share one room with one server.
@@ -498,6 +502,7 @@ index 0000000..63972d7
 +	"io"
 +	"os"
 +	"runtime"
++	"sort"
 +	"sync"
 +	"time"
 +
@@ -766,6 +771,7 @@ index 0000000..63972d7
 +	// the path's min RTT and shrinks above targetQueue.
 +	targetQueue = 400 * time.Millisecond
 +	minInterval = 200 * time.Millisecond
++	rateAvg     = 2 * time.Second
 +
 +	minRTTWindow = 10 * time.Second // min RTT is re-measured this often
 +	maxSamples   = 4096
@@ -793,7 +799,9 @@ index 0000000..63972d7
 +	cw         uint64
 +	ivStart    time.Time
 +	ivMinRTT   time.Duration
-+	ivInflight uint64 // largest in-flight amount during the interval
++	ivInflight uint64  // largest in-flight amount during the interval
++	ivAcked    uint64  // bytes acknowledged during the interval
++	rate       float64 // delivery rate, bytes/s, averaged over ~rateAvg
 +
 +	fixed bool // OLCRTC_FLOW=off: fixed maximal window (for experiments)
 +
@@ -837,26 +845,22 @@ index 0000000..63972d7
 +
 +func (f *flow) onAck(a uint64) {
 +	f.mu.Lock()
-+	if a > f.sent {
-+		a = f.sent // never trust an ack for bytes not sent
-+	}
-+	if a <= f.acked {
++	// A valid ack ends one of our in-flight messages. Anything else is left
++	// over from the peer's previous session with us (for example the server
++	// dropped an idle session and started a new one for the same token) and
++	// would ack data that was never delivered.
++	i := sort.Search(len(f.samples), func(i int) bool { return f.samples[i].end >= a })
++	if a <= f.acked || a > f.sent || i == len(f.samples) || f.samples[i].end != a {
 +		f.mu.Unlock()
 +		return
 +	}
 +	now := time.Now()
++	f.ivAcked += a - f.acked
 +	f.acked = a
 +	f.lastProgress = now
-+
-+	var last *flowSample
-+	i := 0
-+	for ; i < len(f.samples) && f.samples[i].end <= a; i++ {
-+		last = &f.samples[i]
-+	}
-+	if last != nil {
-+		f.onRTT(now, now.Sub(last.at), last.at)
-+	}
-+	f.samples = f.samples[i:]
++	last := f.samples[i]
++	f.onRTT(now, now.Sub(last.at), last.at)
++	f.samples = f.samples[i+1:]
 +	f.mu.Unlock()
 +	f.signal()
 +}
@@ -889,14 +893,22 @@ index 0000000..63972d7
 +		return
 +	}
 +	queue := f.ivMinRTT - f.minRTT
++	// The SFU releases queued data in bursts, so the newest messages of a
++	// burst show a low RTT even while a backlog builds. The window therefore
++	// grows only up to twice what the path has actually delivered per min
++	// RTT, averaged over seconds (acks clump too: one interval can show 3x
++	// the sustained rate).
++	el := now.Sub(f.ivStart).Seconds()
++	f.rate += min(el/rateAvg.Seconds(), 1) * (float64(f.ivAcked)/el - f.rate)
++	perRTT := uint64(f.rate * f.minRTT.Seconds())
 +	switch {
 +	case queue > targetQueue:
 +		f.cw = f.cw * 4 / 5
-+	case queue < targetQueue/2 && f.ivInflight >= f.cw/2:
-+		f.cw = f.cw * 5 / 4 // grow only while the window is actually used
++	case queue < targetQueue/2 && f.ivInflight >= f.cw/2 && 2*perRTT >= f.cw:
++		f.cw = f.cw * 9 / 8
 +	}
 +	f.cw = min(max(f.cw, minCwnd), maxCwnd)
-+	f.ivStart, f.ivMinRTT, f.ivInflight = now, 0, f.sent-f.acked
++	f.ivStart, f.ivMinRTT, f.ivInflight, f.ivAcked = now, 0, f.sent-f.acked, 0
 +}
 +
 +// cwnd returns the current window. Called with f.mu held.
@@ -976,10 +988,10 @@ index 0000000..63972d7
 +}
 diff --git a/internal/muxconn/room_test.go b/internal/muxconn/room_test.go
 new file mode 100644
-index 0000000..6c0fb24
+index 0000000..d637153
 --- /dev/null
 +++ b/internal/muxconn/room_test.go
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,294 @@
 +package muxconn
 +
 +import (
@@ -1252,6 +1264,26 @@ index 0000000..6c0fb24
 +	}
 +	if _, err := cli.Write([]byte("x")); err == nil {
 +		t.Fatal("Write() after close succeeded")
++	}
++}
++
++func TestFlowIgnoresStaleAcks(t *testing.T) {
++	f := newFlow()
++	for i := 0; i < 3; i++ {
++		f.onSent(1000)
++	}
++	f.onAck(5_000_000) // left over from a previous session: beyond what we sent
++	f.onAck(1500)      // not the end of any message we sent
++	if f.acked != 0 {
++		t.Fatalf("stale ack accepted: acked=%d", f.acked)
++	}
++	f.onAck(2000)
++	if f.acked != 2000 || len(f.samples) != 1 {
++		t.Fatalf("valid ack: acked=%d samples=%d, want 2000 and 1", f.acked, len(f.samples))
++	}
++	f.onAck(1000) // old, already covered
++	if f.acked != 2000 {
++		t.Fatalf("ack went backwards: %d", f.acked)
 +	}
 +}
 diff --git a/internal/provider/jazz/datapacket.go b/internal/provider/jazz/datapacket.go
