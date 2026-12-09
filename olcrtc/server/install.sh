@@ -9,7 +9,7 @@ cd "$(dirname "$0")"
 [ -f /etc/olcrtc/olcrtc.env ] || { echo "/etc/olcrtc/olcrtc.env is missing" >&2; exit 1; }
 [ -x /usr/local/bin/olcrtc ] || { echo "/usr/local/bin/olcrtc is missing" >&2; exit 1; }
 
-install -m 755 olcrtc-rotate olcrtc-watchdog /usr/local/sbin/
+install -m 755 olcrtc-rotate olcrtc-watchdog olcrtc-yadisk /usr/local/sbin/
 install -m 644 systemd/*.service systemd/*.timer /etc/systemd/system/
 
 if [ ! -f /etc/olcrtc/rotate.conf ]; then
@@ -25,6 +25,7 @@ MIN_INTERVAL=50m
 # How often connected phones re-read the subscription (through the tunnel).
 REFRESH=5m
 # Uploads the encrypted beacon (path as \$1) to public mirrors for phones that were offline.
+# Yandex Disk (reachable under mobile whitelists): "/usr/local/sbin/olcrtc-yadisk push".
 BEACON_PUSH=
 # Public URLs of the beacon, "|"-separated, put into the link printed by "olcrtc-rotate share".
 BEACON_URLS=
@@ -48,3 +49,9 @@ systemctl enable --now olcrtc-canary olcrtc-watchdog.timer olcrtc-rotate.timer
 echo
 echo "Import this link in the app (it carries the in-tunnel subscription URL):"
 /usr/local/sbin/olcrtc-rotate share
+echo
+echo "Offline phones find the current room through a public beacon. To publish it on Yandex Disk:"
+echo "  1. create an OAuth app at oauth.yandex.ru (access: Yandex Disk app folder, cloud_api:disk.app_folder)"
+echo "  2. olcrtc-yadisk setup   (asks for its ClientID and secret, then shows a code for oauth.yandex.ru/device)"
+echo "  3. set BEACON_PUSH=\"/usr/local/sbin/olcrtc-yadisk push\" in /etc/olcrtc/rotate.conf, run olcrtc-rotate publish"
+echo "  4. add the output of \"olcrtc-yadisk url\" to BEACON_URLS and re-share the link"

@@ -91,6 +91,23 @@ class OlcRtcBeaconTest {
         )
     }
 
+    @Test
+    fun yandexDiskShareLinkUsesPublicDownloadApi() {
+        val api = "https://cloud-api.yandex.net/v1/disk/public/resources/download?public_key="
+        assertEquals(api + "https%3A%2F%2Fdisk.yandex.ru%2Fd%2FAbC-12_x", OlcRtcSubscriptionFetcher.yandexDiskApiUrl("https://disk.yandex.ru/d/AbC-12_x"))
+        assertEquals(api + "https%3A%2F%2Fyadi.sk%2Fi%2Fq1", OlcRtcSubscriptionFetcher.yandexDiskApiUrl(" https://yadi.sk/i/q1 "))
+        assertNull(OlcRtcSubscriptionFetcher.yandexDiskApiUrl("https://disk.yandex.ru.evil.example/d/x"))
+        assertNull(OlcRtcSubscriptionFetcher.yandexDiskApiUrl("http://disk.yandex.ru/d/x"))
+        assertNull(OlcRtcSubscriptionFetcher.yandexDiskApiUrl("https://storage.example/b.txt"))
+    }
+
+    @Test
+    fun jsonHrefIsUnescaped() {
+        val json = """{"href":"https:\/\/downloader.disk.yandex.ru\/disk\/x?a=1&b=\"2\"","method":"GET","templated":false}"""
+        assertEquals("https://downloader.disk.yandex.ru/disk/x?a=1&b=\"2\"", OlcRtcSubscriptionFetcher.jsonHref(json))
+        assertNull(OlcRtcSubscriptionFetcher.jsonHref("""{"error":"DiskNotFoundError"}"""))
+    }
+
     private fun assertThrows(block: () -> Unit) {
         try {
             block()

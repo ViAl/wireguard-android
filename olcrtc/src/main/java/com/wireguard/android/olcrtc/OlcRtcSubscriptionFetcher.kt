@@ -72,13 +72,16 @@ object OlcRtcSubscriptionFetcher {
      * [Download.viaHttpsOnly].
      */
     fun fetchDirect(url: String, timeoutMs: Int = 15_000): Download {
-        var current = url
+        var current = yandexDiskApiUrl(url) ?: url
         var httpsOnly = true
         repeat(MAX_REDIRECTS + 1) {
             val plain = current.startsWith("http://", ignoreCase = true)
             if (plain) httpsOnly = false
             try {
-                return Download(if (plain) fetchPlainHttp(current, timeoutMs) else fetchHttps(current, timeoutMs), httpsOnly)
+                val body = if (plain) fetchPlainHttp(current, timeoutMs) else fetchHttps(current, timeoutMs)
+                // The Disk API answers with {"href": "<one-time download link>"}: one more hop.
+                if (isYandexDiskApi(current)) throw HttpRedirect(jsonHref(body) ?: throw IOException("no href from Yandex Disk"))
+                return Download(body, httpsOnly)
             } catch (r: HttpRedirect) {
                 current = URI(current).resolve(r.location.trim()).toString()
                 if (!current.startsWith("http://", true) && !current.startsWith("https://", true)) {
@@ -166,4 +169,28 @@ object OlcRtcSubscriptionFetcher {
     }
 
     private val IPV4 = Regex("""\d{1,3}(\.\d{1,3}){3}""")
+
+    private const val YADISK_API = "https://cloud-api.yandex.net/v1/disk/public/resources/download"
+    private val YADISK_SHARE = Regex("""https://(disk\.yandex\.[a-z]{2,3}|yadi\.sk)/[di]/[^?#]+""", RegexOption.IGNORE_CASE)
+
+    /**
+     * A Yandex Disk public share link (`https://disk.yandex.ru/d/…`) opens a web page, not the
+     * file; the public download API turns it into a direct link with no account needed. Yandex
+     * services stay reachable when the mobile internet is cut down to a whitelist, which is
+     * exactly when a phone needs the beacon to find the current room.
+     */
+    internal fun yandexDiskApiUrl(url: String): String? {
+        val share = YADISK_SHARE.matchEntire(url.trim())?.value ?: return null
+        return "$YADISK_API?public_key=" + java.net.URLEncoder.encode(share, "UTF-8")
+    }
+
+    private fun isYandexDiskApi(url: String) = url.startsWith("$YADISK_API?", ignoreCase = true)
+
+    /** The "href" string of a small JSON object (no JSON library: org.json is stubbed in unit tests). */
+    internal fun jsonHref(json: String): String? {
+        val raw = Regex(""""href"\s*:\s*"((?:[^"\\]|\\.)*)"""").find(json)?.groupValues?.get(1) ?: return null
+        return Regex("""\\(u([0-9a-fA-F]{4})|.)""").replace(raw) { m ->
+            m.groupValues[2].takeIf { it.isNotEmpty() }?.toInt(16)?.toChar()?.toString() ?: m.groupValues[1]
+        }
+    }
 }
