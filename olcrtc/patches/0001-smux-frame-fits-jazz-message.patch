@@ -18,6 +18,19 @@ index 21cc7ec..c91864e 100644
  	cfg.MaxReceiveBuffer = 16 * 1024 * 1024
  	cfg.MaxStreamBuffer = 1024 * 1024
  	cfg.KeepAliveInterval = 10 * time.Second
+diff --git a/internal/client/client_test.go b/internal/client/client_test.go
+index 3aa146b..d352d40 100644
+--- a/internal/client/client_test.go
++++ b/internal/client/client_test.go
+@@ -40,7 +40,7 @@ func TestSetupCipherRejectsBadInput(t *testing.T) {
+ 
+ func TestSmuxConfig(t *testing.T) {
+ 	cfg := smuxConfig()
+-	if cfg.Version != 2 || !cfg.KeepAliveDisabled || cfg.MaxFrameSize != 32768 || cfg.MaxReceiveBuffer != 16*1024*1024 {
++	if cfg.Version != 2 || !cfg.KeepAliveDisabled || cfg.MaxFrameSize != 12000 || cfg.MaxReceiveBuffer != 16*1024*1024 {
+ 		t.Fatalf("smuxConfig() = %+v", cfg)
+ 	}
+ }
 diff --git a/internal/server/server.go b/internal/server/server.go
 index 51e96f3..2626dc4 100644
 --- a/internal/server/server.go
@@ -31,3 +44,16 @@ index 51e96f3..2626dc4 100644
  	cfg.MaxReceiveBuffer = 16 * 1024 * 1024
  	cfg.MaxStreamBuffer = 1024 * 1024
  	cfg.KeepAliveInterval = 10 * time.Second
+diff --git a/internal/server/server_test.go b/internal/server/server_test.go
+index 26dbd67..44ecd30 100644
+--- a/internal/server/server_test.go
++++ b/internal/server/server_test.go
+@@ -40,7 +40,7 @@ func TestSetupCipherRejectsBadInput(t *testing.T) {
+ 
+ func TestSmuxConfig(t *testing.T) {
+ 	cfg := smuxConfig()
+-	if cfg.Version != 2 || !cfg.KeepAliveDisabled || cfg.MaxFrameSize != 32768 || cfg.MaxReceiveBuffer != 16*1024*1024 {
++	if cfg.Version != 2 || !cfg.KeepAliveDisabled || cfg.MaxFrameSize != 12000 || cfg.MaxReceiveBuffer != 16*1024*1024 {
+ 		t.Fatalf("smuxConfig() = %+v", cfg)
+ 	}
+ }
