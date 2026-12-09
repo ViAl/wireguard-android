@@ -17,9 +17,9 @@ The source code for these artifacts is available under their respective licenses
 ### libgojni.so (Go runtime JNI bridge)
 
 - **Built by:** gomobile bind
-- **Commit SHA:** `028e94d4ce4e3772f826937c61e5465c4ced5755` (same as olcrtc-classes.jar)
-- **SHA256 (arm64-v8a, ELF e_machine 0xB7):** `c5e0638e2ca2fe3d32c1413f61f72220a3e2aed0435ef38656ce3caefdace6f5`
-- **SHA256 (x86_64, ELF e_machine 0x3E):** `5ed0300002f9ac3a35375ede9002098474575e4de390c91e36489a882985bf5c`
+- **Commit SHA:** `028e94d4ce4e3772f826937c61e5465c4ced5755` (same as olcrtc-classes.jar) + `olcrtc/patches/*.patch` (CI run 48235443863)
+- **SHA256 (arm64-v8a, ELF e_machine 0xB7):** `8f30be28dd31fbac5693e4506ac93e281bded38a304c6dfee6cb6e687097c6e6`
+- **SHA256 (x86_64, ELF e_machine 0x3E):** `d3d7931126277781bd1a8ee2884c1cdabde998756599b2d5d6c2424325f65ce7`
 - **License:** Go's BSD-style license (https://golang.org/LICENSE)
 
 ### libhev-socks5-tunnel.so (tun2socks)
