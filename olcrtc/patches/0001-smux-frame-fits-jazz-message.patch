@@ -1,0 +1,33 @@
+olcrtc (pinned 028e94d) sends smux frames of up to 32 KiB, but the Jazz provider silently
+drops datachannel messages over 12288 bytes. smux has no retransmission, so the first
+full-size frame stalls its stream forever: small requests work, downloads hang.
+12000-byte frames + AEAD overhead fit in one message. Only the sender's limit matters,
+so a patched server already fixes downloads for unpatched clients.
+Upstream fixed this differently (per-transport frame size) after dropping Jazz.
+
+diff --git a/internal/client/client.go b/internal/client/client.go
+index 21cc7ec..c91864e 100644
+--- a/internal/client/client.go
++++ b/internal/client/client.go
+@@ -242,7 +242,7 @@ func smuxConfig() *smux.Config {
+ 	cfg := smux.DefaultConfig()
+ 	cfg.Version = 2
+ 	cfg.KeepAliveDisabled = true
+-	cfg.MaxFrameSize = 32768
++	cfg.MaxFrameSize = 12000 // fit one frame + AEAD into a 12288-byte Jazz message
+ 	cfg.MaxReceiveBuffer = 16 * 1024 * 1024
+ 	cfg.MaxStreamBuffer = 1024 * 1024
+ 	cfg.KeepAliveInterval = 10 * time.Second
+diff --git a/internal/server/server.go b/internal/server/server.go
+index 51e96f3..2626dc4 100644
+--- a/internal/server/server.go
++++ b/internal/server/server.go
+@@ -163,7 +163,7 @@ func smuxConfig() *smux.Config {
+ 	cfg := smux.DefaultConfig()
+ 	cfg.Version = 2
+ 	cfg.KeepAliveDisabled = true
+-	cfg.MaxFrameSize = 32768
++	cfg.MaxFrameSize = 12000 // fit one frame + AEAD into a 12288-byte Jazz message
+ 	cfg.MaxReceiveBuffer = 16 * 1024 * 1024
+ 	cfg.MaxStreamBuffer = 1024 * 1024
+ 	cfg.KeepAliveInterval = 10 * time.Second

@@ -85,6 +85,16 @@ jobs:
           path: olcrtc-src
           submodules: recursive
 
+      - name: Apply olcrtc patches
+        if: ${{ github.event_name != 'pull_request' || vars.FORCE_GOMOBILE == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for p in olcrtc/patches/*.patch; do
+            echo "Applying $p"
+            git -C olcrtc-src apply --verbose "${{ github.workspace }}/$p"
+          done
+
       - name: Install gomobile
         if: ${{ github.event_name != 'pull_request' || vars.FORCE_GOMOBILE == 'true' }}
         shell: bash
