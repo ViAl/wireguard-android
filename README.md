@@ -1,7 +1,7 @@
 # WireGuard Android — Jail Edition
 
 A modified Android GUI for [WireGuard](https://www.wireguard.com/), based on the official app.  
-This fork adds three feature areas designed for users who need more control over app-level network routing and app isolation on Android.
+This fork adds app-level routing and isolation features, and a second VPN transport, OlcRTC, that tunnels traffic through a video-conferencing service for networks where WireGuard is blocked.
 
 > ⚠️ This is a fork. Upstream improvements are periodically merged. The core WireGuard tunnel functionality remains unchanged.
 
@@ -50,6 +50,18 @@ Inspect installed apps for capabilities and permissions that could impact privac
 - **Badge system** (`JailAppClassifier`): apps in the list display badges: `High risk`, `Selected`, `In work profile`, `Work profile missing`, `System app`.
 - **Sterile launch** (`SterileLaunchManager`): a pre-launch checklist (tunnel status, app selection, risk level, work profile copy) and profile-aware launch via `CrossProfileApps`.
 
+### 4. OlcRTC Transport
+
+A separate VPN in the **OlcRTC** tab, built on [olcrtc](https://github.com/openlibrecommunity/olcrtc): the phone and an exit node join the same SberJazz conference room and exchange encrypted data over its datachannel. On networks that only let known services through, the traffic looks like a call.
+
+- **Per-app routing**: all apps, all except selected, or only selected; IPv6 and DNS cannot leak past the VPN.
+- **Honest state and self-healing**: CONNECTED only after an end-to-end probe; automatic reconnect on stalls and network changes, with the TUN kept up meanwhile.
+- **Room rotation**: the exit node moves to a new room every 1–2 h. Connected phones follow via an in-tunnel subscription; phones that were offline find the room via an encrypted beacon on Yandex Disk.
+- **Several devices per room and flow control** (olcrtc patch `0002`): ~2–4 Mbit/s each way, responsive while downloading.
+- **Process isolation**: runs in its own process, so its Go runtime never meets WireGuard's.
+
+Exit-node setup (`olcrtc/server/`), the wire protocol, patches, native library updates and known issues (Telemost does not work) are in **[docs/olcrtc.md](docs/olcrtc.md)**.
+
 ---
 
 ## UI Changes
@@ -77,6 +89,8 @@ $ ./gradlew assembleRelease
 ```
 
 macOS users may need [flock(1)](https://github.com/discoteq/flock).
+
+The OlcRTC native libraries (`olcrtc/src/main/jniLibs/*/libgojni.so`) are committed, so no Go toolchain is needed for a normal build. CI rebuilds them from olcrtc `028e94d` + `olcrtc/patches/`; see [docs/olcrtc.md](docs/olcrtc.md#olcrtc-patches-and-native-libraries) for updating them.
 
 ---
 
