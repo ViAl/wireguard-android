@@ -19,7 +19,9 @@ import androidx.datastore.preferences.preferencesDataStoreFile
 import com.google.android.material.color.DynamicColors
 import com.wireguard.android.backend.Backend
 import com.wireguard.android.backend.GoBackend
+import com.wireguard.android.backend.Tunnel
 import com.wireguard.android.backend.WgQuickBackend
+import com.wireguard.android.olcrtc.OlcRtcManager
 import com.wireguard.android.configStore.FileConfigStore
 import com.wireguard.android.jail.JailComponent
 import com.wireguard.android.jail.enterprise.PostProvisioningHandler
@@ -86,9 +88,51 @@ class Application : android.app.Application() {
         return backend
     }
 
+    private fun isOlcRtcProcess(): Boolean {
+        val processName = if (Build.VERSION.SDK_INT >= 28) {
+            android.app.Application.getProcessName()
+        } else {
+            try {
+                val am = getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+                val pid = android.os.Process.myPid()
+                val infos = am.runningAppProcesses
+                infos?.firstOrNull { it.pid == pid }?.processName
+            } catch (e: Exception) {
+                null
+            }
+        }
+        return processName?.endsWith(":olcrtc") == true
+    }
+
+    private fun logLoadedLibraries(label: String) {
+        try {
+            val maps = java.io.File("/proc/self/maps").readText()
+            val processName = if (Build.VERSION.SDK_INT >= 28) {
+                android.app.Application.getProcessName()
+            } else {
+                "<unknown>"
+            }
+            Log.d(TAG, "$label process=$processName pid=${android.os.Process.myPid()} " +
+                "hasWgGo=${maps.contains("libwg-go.so")} " +
+                "hasGoJni=${maps.contains("libgojni.so")} " +
+                "hasOlcRtcTun2Socks=${maps.contains("libolcrtc_tun2socks.so")}")
+        } catch (e: Exception) {
+            Log.w(TAG, "logLoadedLibraries failed", e)
+        }
+    }
+
     override fun onCreate() {
         Log.i(TAG, USER_AGENT)
         super.onCreate()
+
+        if (isOlcRtcProcess()) {
+            Log.i(TAG, ":olcrtc process detected — skipping full WireGuard Application init")
+            logLoadedLibraries("after-detection")
+            return
+        }
+
+        logLoadedLibraries("before-init")
+
         WorkProfileLogger.init(this)
         DynamicColors.applyToActivitiesIfAvailable(this)
         rootShell = RootShell(applicationContext)
@@ -113,6 +157,20 @@ class Application : android.app.Application() {
         }
         tunnelManager = TunnelManager(FileConfigStore(applicationContext))
         tunnelManager.onCreate()
+
+        // Before OlcRTC connects, stop active WireGuard tunnels to avoid
+        // TUN fd conflict (hev-socks5-tunnel's netif_add aborts on a second TUN).
+        OlcRtcManager.onBeforeConnect = suspend {
+            val manager = getTunnelManager()
+            for (tunnel in manager.getTunnels()) {
+                if (tunnel.state == Tunnel.State.UP) {
+                    android.util.Log.d("OlcRtcGuard", "Stopping WG tunnel '${tunnel.name}' before OlcRTC")
+                    manager.setTunnelState(tunnel, Tunnel.State.DOWN)
+                }
+            }
+        }
+        // The :olcrtc process may still be running a tunnel if this process was restarted.
+        OlcRtcManager.attachToRunningService(applicationContext)
         jailComponent = JailComponent(applicationContext, coroutineScope, tunnelManager)
 
         // Auto-detect ADB/NFC provisioning: if the app is already a profile owner
@@ -134,6 +192,8 @@ class Application : android.app.Application() {
             }
         }
         Updater.monitorForUpdates()
+
+        logLoadedLibraries("after-init")
 
         if (BuildConfig.DEBUG) {
             StrictMode.setVmPolicy(VmPolicy.Builder().detectAll().penaltyLog().build())

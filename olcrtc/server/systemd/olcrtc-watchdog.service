@@ -1,0 +1,6 @@
+[Unit]
+Description=End-to-end check of the olcrtc exit node through the canary
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/olcrtc-watchdog

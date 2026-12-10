@@ -67,6 +67,106 @@ jobs:
             "ndk;${ANDROID_NDK_VERSION}" \
             "cmake;${ANDROID_CMAKE_VERSION}"
 
+
+      - name: Setup Go
+        if: ${{ github.event_name != 'pull_request' || vars.FORCE_GOMOBILE == 'true' }}
+        uses: actions/setup-go@v6
+        with:
+          # Pinned so rebuilds of the same commit produce the same libgojni.so.
+          go-version: '1.27.4'
+          cache-dependency-path: olcrtc-src/go.sum
+
+      - name: Checkout olcrtc source
+        if: ${{ github.event_name != 'pull_request' || vars.FORCE_GOMOBILE == 'true' }}
+        uses: actions/checkout@v4
+        with:
+          repository: openlibrecommunity/olcrtc
+          ref: 028e94d4ce4e3772f826937c61e5465c4ced5755
+          path: olcrtc-src
+          submodules: recursive
+
+      - name: Apply olcrtc patches
+        if: ${{ github.event_name != 'pull_request' || vars.FORCE_GOMOBILE == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for p in olcrtc/patches/*.patch; do
+            echo "Applying $p"
+            git -C olcrtc-src apply --verbose "${{ github.workspace }}/$p"
+          done
+
+      - name: Install gomobile
+        if: ${{ github.event_name != 'pull_request' || vars.FORCE_GOMOBILE == 'true' }}
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.ANDROID_NDK_VERSION }}
+        run: |
+          export ANDROID_NDK_ROOT="${ANDROID_NDK_HOME}"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          # Pinned: gomobile and gobind must match each other and the committed olcrtc-classes.jar.
+          GOMOBILE_VERSION=v0.0.0-20261202152028-1141fba19917
+          go install golang.org/x/mobile/cmd/gomobile@${GOMOBILE_VERSION}
+          go install golang.org/x/mobile/cmd/gobind@${GOMOBILE_VERSION}
+          gomobile init
+
+      - name: Build olcrtc AAR from source
+        if: ${{ github.event_name != 'pull_request' || vars.FORCE_GOMOBILE == 'true' }}
+        shell: bash
+        env:
+          OLCRTC_REPO: ${{ github.workspace }}/olcrtc-src
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.ANDROID_NDK_VERSION }}
+        run: |
+          export ANDROID_NDK_ROOT="${ANDROID_NDK_HOME}"
+          cd "${OLCRTC_REPO}"
+          gomobile bind -target=android -androidapi 21 -ldflags "-s -w -checklinkname=0" -o /tmp/olcrtc.aar ./mobile 2>&1
+          echo "AAR size: $(ls -lh /tmp/olcrtc.aar | awk '{print $5}')"
+
+      - name: Use gomobile-built AAR
+        if: ${{ github.event_name != 'pull_request' || vars.FORCE_GOMOBILE == 'true' }}
+        shell: bash
+        run: |
+          # Extract classes.jar and libgojni.so from the freshly built AAR
+          cd /tmp && rm -rf aar-extract && mkdir aar-extract && cd aar-extract
+          unzip -o /tmp/olcrtc.aar 2>&1 | tail -3
+          # Copy to the project
+          cp classes.jar ${{ github.workspace }}/olcrtc/src/main/libs/olcrtc-classes.jar
+          # Copy libgojni.so for all available ABIs
+          for abi in arm64-v8a x86_64; do
+            if [ -f "jni/$abi/libgojni.so" ]; then
+              cp "jni/$abi/libgojni.so" "${{ github.workspace }}/olcrtc/src/main/jniLibs/$abi/libgojni.so"
+              echo "Copied jni/$abi/libgojni.so"
+            fi
+          done
+          echo "Updated AAR artifacts from gomobile build"
+
+      - name: Upload olcrtc AAR
+        if: ${{ github.event_name != 'pull_request' || vars.FORCE_GOMOBILE == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: olcrtc-aar
+          path: /tmp/olcrtc.aar
+          if-no-files-found: error
+
+      - name: Verify native library architectures
+        shell: bash
+        run: |
+          set -euo pipefail
+          # ELF e_machine (offset 18): 0xb7 = AArch64, 0x3e = x86-64
+          declare -A expected=([arm64-v8a]=b7 [x86_64]=3e)
+          status=0
+          for abi in "${!expected[@]}"; do
+            for so in olcrtc/src/main/jniLibs/$abi/*.so; do
+              machine=$(od -A n -t x1 -j 18 -N 1 "$so" | tr -d ' ')
+              if [ "$machine" != "${expected[$abi]}" ]; then
+                echo "::error::$so has ELF machine 0x$machine, expected 0x${expected[$abi]} for $abi"
+                status=1
+              else
+                echo "OK $so"
+              fi
+            done
+          done
+          exit $status
+
       - name: Make Gradle wrapper executable
         shell: bash
         run: chmod +x ./gradlew
@@ -94,6 +194,10 @@ jobs:
           echo "ANDROID_KEYSTORE_PASSWORD=${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" >> "$GITHUB_ENV"
           echo "ANDROID_KEY_ALIAS=${{ secrets.ANDROID_KEY_ALIAS }}" >> "$GITHUB_ENV"
           echo "ANDROID_KEY_PASSWORD=${{ secrets.ANDROID_KEY_PASSWORD }}" >> "$GITHUB_ENV"
+
+      - name: Run OlcRTC unit tests
+        shell: bash
+        run: ./gradlew --no-daemon :olcrtc:testDebugUnitTest
 
       - name: Build release APK (signed via Gradle when keystore available)
         shell: bash

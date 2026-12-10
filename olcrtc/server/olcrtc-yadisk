@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Publish the olcrtc beacon on Yandex Disk.
+
+Yandex services stay reachable when mobile internet is cut down to a whitelist, so a phone
+that was offline during a rotation can still read the beacon and find the current room.
+The beacon is encrypted and authenticated with KEY; the public link reveals nothing.
+
+  olcrtc-yadisk setup        one-time: ask for the OAuth app ClientID/secret, save them, then login
+  olcrtc-yadisk login        authorize this server (device code, entered at oauth.yandex.ru/device)
+  olcrtc-yadisk push FILE    upload FILE as the beacon and keep it public (BEACON_PUSH)
+  olcrtc-yadisk url          print the public link (put it into BEACON_URLS)
+
+/etc/olcrtc/yadisk.conf (mode 600) holds the OAuth app of the owner:
+  CLIENT_ID=...   CLIENT_SECRET=...   [DISK_PATH=app:/beacon.txt]
+The app needs only "cloud_api:disk.app_folder" (its own folder on the Disk).
+Tokens are kept in /var/lib/olcrtc-rot/yadisk-token.json (mode 600) and refreshed on 401.
+"""
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+CONF = os.environ.get("YADISK_CONF", "/etc/olcrtc/yadisk.conf")
+TOKEN_FILE = os.environ.get("YADISK_TOKEN_FILE", "/var/lib/olcrtc-rot/yadisk-token.json")
+API = "https://cloud-api.yandex.net/v1/disk"
+OAUTH = "https://oauth.yandex.ru"
+
+
+def log(msg):
+    print(f"olcrtc-yadisk: {msg}", file=sys.stderr)
+
+
+def conf():
+    c = {"DISK_PATH": "app:/beacon.txt"}
+    with open(CONF) as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                c[k.strip()] = v.strip().strip('"')
+    for k in ("CLIENT_ID", "CLIENT_SECRET"):
+        if not c.get(k):
+            sys.exit(f"olcrtc-yadisk: {k} missing in {CONF}")
+    return c
+
+
+def request(method, url, data=None, headers=None, timeout=20):
+    body = urllib.parse.urlencode(data).encode() if isinstance(data, dict) else data
+    req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+            return r.status, json.loads(raw) if raw[:1] in (b"{", b"[") else {}
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            return e.code, json.loads(raw)
+        except ValueError:
+            return e.code, {}
+
+
+def save_token(tok):
+    tok["obtained_at"] = int(time.time())
+    tmp = TOKEN_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(tok, f)
+    os.replace(tmp, TOKEN_FILE)
+
+
+def load_token():
+    try:
+        with open(TOKEN_FILE) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        sys.exit(f"olcrtc-yadisk: not authorized yet, run: olcrtc-yadisk login")
+
+
+def refresh(c, tok):
+    if not tok.get("refresh_token"):
+        sys.exit("olcrtc-yadisk: token expired and no refresh token; run: olcrtc-yadisk login")
+    code, res = request("POST", OAUTH + "/token", {
+        "grant_type": "refresh_token", "refresh_token": tok["refresh_token"],
+        "client_id": c["CLIENT_ID"], "client_secret": c["CLIENT_SECRET"]})
+    if code != 200 or "access_token" not in res:
+        sys.exit(f"olcrtc-yadisk: token refresh failed: HTTP {code} {res.get('error', '')}")
+    res.setdefault("refresh_token", tok["refresh_token"])
+    save_token(res)
+    log("access token refreshed")
+    return res
+
+
+def disk(c, method, path, params, tok, data=None, retried=False):
+    url = f"{API}{path}?{urllib.parse.urlencode(params)}"
+    code, res = request(method, url, data, {"Authorization": "OAuth " + tok["access_token"]})
+    if code == 401 and not retried:
+        tok.update(refresh(c, tok))
+        return disk(c, method, path, params, tok, data, True)
+    return code, res
+
+
+def setup():
+    import getpass
+    client_id = input("Yandex OAuth app ClientID: ").strip()
+    secret = getpass.getpass("Client secret (not echoed): ").strip()
+    if not client_id or not secret:
+        sys.exit("olcrtc-yadisk: both values are required")
+    fd = os.open(CONF + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(f"CLIENT_ID={client_id}\nCLIENT_SECRET={secret}\n")
+    os.replace(CONF + ".tmp", CONF)
+    print("Saved to " + CONF)
+    login()
+
+
+def login():
+    c = conf()
+    device = {"client_id": c["CLIENT_ID"], "device_id": "olcrtc-" + os.uname().nodename[:40], "device_name": "olcrtc server"}
+    code, res = request("POST", OAUTH + "/device/code", device)
+    if code != 200:
+        sys.exit(f"olcrtc-yadisk: device code request failed: HTTP {code} {res.get('error_description', res.get('error', ''))}")
+    print(f"Open {res['verification_url']} and enter the code: {res['user_code']}", flush=True)
+    deadline = time.time() + int(res.get("expires_in", 300))
+    interval = max(int(res.get("interval", 5)), 1)
+    while time.time() < deadline:
+        time.sleep(interval)
+        code, tok = request("POST", OAUTH + "/token", {
+            "grant_type": "device_code", "code": res["device_code"],
+            "client_id": c["CLIENT_ID"], "client_secret": c["CLIENT_SECRET"]})
+        if code == 200 and "access_token" in tok:
+            save_token(tok)
+            print("Authorized; token saved to " + TOKEN_FILE)
+            return
+        if tok.get("error") not in ("authorization_pending", "slow_down"):
+            sys.exit(f"olcrtc-yadisk: authorization failed: {tok.get('error_description', tok.get('error', code))}")
+    sys.exit("olcrtc-yadisk: the code expired; run login again")
+
+
+def public_url(c, tok):
+    code, res = disk(c, "GET", "/resources", {"path": c["DISK_PATH"], "fields": "public_url"}, tok)
+    return res.get("public_url") if code == 200 else None
+
+
+def push(path):
+    c, tok = conf(), load_token()
+    with open(path, "rb") as f:
+        payload = f.read()
+    code, res = disk(c, "GET", "/resources/upload", {"path": c["DISK_PATH"], "overwrite": "true"}, tok)
+    if code != 200 or "href" not in res:
+        sys.exit(f"olcrtc-yadisk: no upload link: HTTP {code} {res.get('error', '')}")
+    code, _ = request(res.get("method", "PUT"), res["href"], payload, {"Content-Type": "text/plain"}, timeout=40)
+    if code not in (200, 201, 202):
+        sys.exit(f"olcrtc-yadisk: upload failed: HTTP {code}")
+    if not public_url(c, tok):
+        code, res = disk(c, "PUT", "/resources/publish", {"path": c["DISK_PATH"]}, tok)
+        if code != 200:
+            sys.exit(f"olcrtc-yadisk: publish failed: HTTP {code} {res.get('error', '')}")
+        log("published: " + (public_url(c, tok) or "?"))
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "setup":
+        setup()
+    elif cmd == "login":
+        login()
+    elif cmd == "push" and len(sys.argv) == 3:
+        push(sys.argv[2])
+    elif cmd == "url":
+        url = public_url(conf(), load_token())
+        if not url:
+            sys.exit("olcrtc-yadisk: the beacon is not published yet (run a push)")
+        print(url)
+    else:
+        print(__doc__.strip())
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

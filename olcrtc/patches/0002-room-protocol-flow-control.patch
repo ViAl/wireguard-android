@@ -1,0 +1,1831 @@
+Room protocol v2: several clients in one Jazz room, plus flow control.
+
+Legacy olcrtc runs one smux session over the whole room: a second client's
+frames collide with the first one's (same stream ids, one shared session) and
+the server's replies reach everybody. It also sends as fast as smux writes:
+the server's SCTP buffer and the SFU queue megabytes, so a 1 KB request made
+during a download waits 6-20 s or times out, and uploads crawl (~33 kB/s; a
+3 MB upload does not finish in 90 s).
+
+Every message now carries nonce | AEAD(token | kind | ack | off | payload).
+The client picks a random token per smux session; the server runs one smux
+session per token and answers the sender's participant identity only (Jazz
+UserPacket destination_identities, field 6; the SFU stamps the sender's
+identity into field 5). Up/down messages use different AEAD associated data,
+so they can never be confused with each other or with legacy messages (no
+AD). The receiver echoes byte offsets as acks (an ack that does not end an
+in-flight message is stale and ignored); the sender keeps a delay-based
+window in flight: it grows while its own queue adds < 200 ms to the path's
+min RTT and the window is below 2x the delivered bytes per min RTT (averaged
+over ~2 s, because the SFU releases data and acks in bursts), and shrinks
+above 400 ms. The min RTT is re-probed every 10 s.
+
+Measured on the bench (4 parallel downloads + 1 KB probes): probes 1-3 s,
+none failed (legacy: 6-20 s, failures); bulk 1.6-2.8 Mbit/s (legacy 1-3);
+upload 3-4 Mbit/s. Android emulator: 2.8-3.9 Mbit/s down (legacy APK 1.6).
+Two v2 clients plus a legacy client in one room all work at once.
+
+Compatibility: a v2 server still serves one legacy client (unicast to the
+last legacy sender). A v2 client needs a v2 server - deploy servers first.
+Diagnostics: OLCRTC_FLOW_LOG=1 logs per-session window state every 5 s on
+the server; OLCRTC_FLOW=off disables the window (for comparison runs).
+
+diff --git a/internal/carrier/builtin/provider_adapter.go b/internal/carrier/builtin/provider_adapter.go
+index ced340e..63abbad 100644
+--- a/internal/carrier/builtin/provider_adapter.go
++++ b/internal/carrier/builtin/provider_adapter.go
+@@ -119,3 +119,19 @@ func (v *providerVideoTrack) AddTrack(track webrtc.TrackLocal) error {
+ func (v *providerVideoTrack) SetTrackHandler(cb func(*webrtc.TrackRemote, *webrtc.RTPReceiver)) {
+ 	v.provider.SetVideoTrackHandler(cb)
+ }
++
++type addressedSender interface {
++	SendTo(dest string, data []byte) error
++}
++
++// SendTo sends to one participant when the provider supports addressing,
++// otherwise it broadcasts.
++func (p *providerByteStream) SendTo(dest string, data []byte) error {
++	if as, ok := p.provider.(addressedSender); ok {
++		if err := as.SendTo(dest, data); err != nil {
++			return fmt.Errorf("send to: %w", err)
++		}
++		return nil
++	}
++	return p.Send(data)
++}
+diff --git a/internal/carrier/builtin/register.go b/internal/carrier/builtin/register.go
+index 7d955c6..f5134cb 100644
+--- a/internal/carrier/builtin/register.go
++++ b/internal/carrier/builtin/register.go
+@@ -23,12 +23,13 @@ func Register() {
+ func registerProvider(name string, factory providerFactory) {
+ 	carrier.Register(name, func(ctx context.Context, cfg carrier.Config) (carrier.Session, error) {
+ 		prov, err := factory(ctx, provider.Config{
+-			RoomURL:   cfg.RoomURL,
+-			Name:      cfg.Name,
+-			OnData:    cfg.OnData,
+-			DNSServer: cfg.DNSServer,
+-			ProxyAddr: cfg.ProxyAddr,
+-			ProxyPort: cfg.ProxyPort,
++			RoomURL:    cfg.RoomURL,
++			Name:       cfg.Name,
++			OnData:     cfg.OnData,
++			OnDataFrom: cfg.OnDataFrom,
++			DNSServer:  cfg.DNSServer,
++			ProxyAddr:  cfg.ProxyAddr,
++			ProxyPort:  cfg.ProxyPort,
+ 		})
+ 		if err != nil {
+ 			return nil, err
+diff --git a/internal/carrier/carrier.go b/internal/carrier/carrier.go
+index 3dde979..af9f8d9 100644
+--- a/internal/carrier/carrier.go
++++ b/internal/carrier/carrier.go
+@@ -38,12 +38,13 @@ type VideoTrackCapable interface {
+ 
+ // Config holds carrier configuration.
+ type Config struct {
+-	RoomURL   string
+-	Name      string
+-	OnData    func([]byte)
+-	DNSServer string
+-	ProxyAddr string
+-	ProxyPort int
++	RoomURL    string
++	Name       string
++	OnData     func([]byte)
++	OnDataFrom func(from string, data []byte) // receive with sender identity (addressing-aware carriers)
++	DNSServer  string
++	ProxyAddr  string
++	ProxyPort  int
+ }
+ 
+ // Factory creates a new carrier session.
+diff --git a/internal/client/client.go b/internal/client/client.go
+index c91864e..921ddff 100644
+--- a/internal/client/client.go
++++ b/internal/client/client.go
+@@ -11,6 +11,7 @@ import (
+ 	"io"
+ 	"net"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/openlibrecommunity/olcrtc/internal/crypto"
+@@ -44,15 +45,19 @@ var (
+ 
+ // Client handles local SOCKS5 connections and tunnels them to the server.
+ type Client struct {
+-	ln        link.Link
+-	cipher    *crypto.Cipher
+-	conn      *muxconn.Conn
+-	session   *smux.Session
+-	sessMu    sync.RWMutex
+-	clientID  string
+-	dnsServer string
+-	socksUser string
+-	socksPass string
++	ln      link.Link
++	cipher  *crypto.Cipher
++	conn    *muxconn.PeerConn
++	resetMu sync.Mutex
++	// Room protocol: identity of the server and when it last spoke.
++	serverDest atomic.Value
++	lastDown   atomic.Int64
++	session    *smux.Session
++	sessMu     sync.RWMutex
++	clientID   string
++	dnsServer  string
++	socksUser  string
++	socksPass  string
+ }
+ 
+ // Run starts the client with the specified parameters.
+@@ -188,7 +193,8 @@ func (c *Client) bringUpLink(
+ 		RoomURL:         roomURL,
+ 		ClientID:        c.clientID,
+ 		Name:            names.Generate(),
+-		OnData:          c.onData,
++		OnData:          func(data []byte) { c.onDataFrom("", data) },
++		OnDataFrom:      c.onDataFrom,
+ 		DNSServer:       dnsServer,
+ 		ProxyAddr:       socksProxyAddr,
+ 		ProxyPort:       socksProxyPort,
+@@ -224,14 +230,9 @@ func (c *Client) bringUpLink(
+ 		return fmt.Errorf("failed to connect link: %w", err)
+ 	}
+ 
+-	c.conn = muxconn.New(ln, c.cipher)
+-	sess, err := smux.Client(c.conn, smuxConfig())
+-	if err != nil {
++	if _, err := c.newSession(); err != nil {
+ 		return fmt.Errorf("smux client: %w", err)
+ 	}
+-	c.sessMu.Lock()
+-	c.session = sess
+-	c.sessMu.Unlock()
+ 
+ 	go ln.WatchConnection(ctx)
+ 	return nil
+@@ -252,25 +253,94 @@ func smuxConfig() *smux.Config {
+ 
+ func (c *Client) handleReconnect() {
+ 	logger.Infof("client link reconnect - tearing down smux session")
+-	c.sessMu.Lock()
+-	if c.session != nil {
+-		_ = c.session.Close()
+-		c.session = nil
++	if _, err := c.newSession(); err != nil {
++		logger.Warnf("smux re-init failed: %v", err)
+ 	}
+-	if c.conn != nil {
+-		_ = c.conn.Close()
+-		c.conn = nil
++}
++
++// newSession replaces the smux session with a fresh one under a new token,
++// so the server starts a fresh session for it too.
++func (c *Client) newSession() (*smux.Session, error) {
++	conn := muxconn.NewPeerConn(muxconn.NewToken(), c.cipher, muxconn.ADUp, c.sendUp, c.ln.CanSend)
++	sess, err := smux.Client(conn, smuxConfig())
++	if err != nil {
++		return nil, fmt.Errorf("smux client: %w", err)
+ 	}
++	c.sessMu.Lock()
++	oldSess, oldConn := c.session, c.conn
++	c.session, c.conn = sess, conn
+ 	c.sessMu.Unlock()
+-	c.conn = muxconn.New(c.ln, c.cipher)
+-	sess, err := smux.Client(c.conn, smuxConfig())
++	if oldSess != nil {
++		_ = oldSess.Close()
++	}
++	if oldConn != nil {
++		_ = oldConn.Close()
++	}
++	return sess, nil
++}
++
++// currentSession returns a live smux session, starting a new one when the
++// last one died (for example after the server stopped acknowledging).
++func (c *Client) currentSession() *smux.Session {
++	c.sessMu.RLock()
++	sess := c.session
++	c.sessMu.RUnlock()
++	if sess != nil && !sess.IsClosed() {
++		return sess
++	}
++	c.resetMu.Lock()
++	defer c.resetMu.Unlock()
++	c.sessMu.RLock()
++	sess = c.session
++	c.sessMu.RUnlock()
++	if sess != nil && !sess.IsClosed() {
++		return sess
++	}
++	logger.Infof("smux session closed - starting a new one")
++	sess, err := c.newSession()
+ 	if err != nil {
+ 		logger.Warnf("smux re-init failed: %v", err)
++		return nil
++	}
++	return sess
++}
++
++// serverFresh is how long after the last message from the server the client
++// keeps addressing the server's identity directly; after that (the server
++// may have rejoined under a new identity) it speaks to the whole room.
++const serverFresh = 3 * time.Second
++
++// sendUp sends one sealed message to the server.
++func (c *Client) sendUp(msg []byte) error {
++	dest, _ := c.serverDest.Load().(string)
++	if dest != "" && time.Since(time.Unix(0, c.lastDown.Load())) < serverFresh {
++		if as, ok := c.ln.(interface {
++			SendTo(dest string, data []byte) error
++		}); ok {
++			return as.SendTo(dest, msg) //nolint:wrapcheck // thin pass-through
++		}
++	}
++	return c.ln.Send(msg) //nolint:wrapcheck // thin pass-through
++}
++
++// onDataFrom accepts only server messages for the current session; other
++// clients' traffic and stale sessions fail the check and are dropped.
++func (c *Client) onDataFrom(from string, data []byte) {
++	m, err := muxconn.Open(c.cipher, muxconn.ADDown, data)
++	if err != nil {
+ 		return
+ 	}
+-	c.sessMu.Lock()
+-	c.session = sess
+-	c.sessMu.Unlock()
++	c.sessMu.RLock()
++	conn := c.conn
++	c.sessMu.RUnlock()
++	if conn == nil || m.Token != conn.Token() {
++		return
++	}
++	if from != "" {
++		c.serverDest.Store(from)
++		c.lastDown.Store(time.Now().UnixNano())
++	}
++	conn.Deliver(m)
+ }
+ 
+ func (c *Client) shutdown() {
+@@ -303,15 +373,6 @@ func setupCipher(keyHex string) (*crypto.Cipher, error) {
+ 	return cipher, nil
+ }
+ 
+-func (c *Client) onData(data []byte) {
+-	c.sessMu.RLock()
+-	conn := c.conn
+-	c.sessMu.RUnlock()
+-	if conn != nil {
+-		conn.Push(data)
+-	}
+-}
+-
+ func (c *Client) acceptLoop(ctx context.Context, ln net.Listener) {
+ 	for {
+ 		conn, err := ln.Accept()
+@@ -340,10 +401,8 @@ func (c *Client) handleSocks5(_ context.Context, conn net.Conn) {
+ 		return
+ 	}
+ 
+-	c.sessMu.RLock()
+-	sess := c.session
+-	c.sessMu.RUnlock()
+-	if sess == nil || sess.IsClosed() {
++	sess := c.currentSession()
++	if sess == nil {
+ 		_, _ = conn.Write(replyHostUnreachable())
+ 		return
+ 	}
+diff --git a/internal/client/client_test.go b/internal/client/client_test.go
+index d352d40..473665d 100644
+--- a/internal/client/client_test.go
++++ b/internal/client/client_test.go
+@@ -492,9 +492,18 @@ func (s *closerLinkStub) SetEndedCallback(func(string))   {}
+ func (s *closerLinkStub) WatchConnection(context.Context) {}
+ func (s *closerLinkStub) CanSend() bool                   { return true }
+ 
+-func TestOnDataWithNilConn(_ *testing.T) {
+-	c := &Client{}
+-	c.onData([]byte("ignored"))
++func TestOnDataWithNilConn(t *testing.T) {
++	cipher, err := cryptopkg.NewCipher("01234567890123456789012345678901")
++	if err != nil {
++		t.Fatalf("NewCipher() error = %v", err)
++	}
++	c := &Client{cipher: cipher}
++	c.onDataFrom("", []byte("ignored"))
++	msg, err := muxconn.Seal(cipher, muxconn.ADDown, muxconn.Message{Kind: muxconn.KindData, Payload: []byte("x")})
++	if err != nil {
++		t.Fatalf("Seal() error = %v", err)
++	}
++	c.onDataFrom("srv", msg) // no session yet: dropped
+ }
+ 
+ func TestShutdownClosesLinkAndConn(t *testing.T) {
+@@ -506,7 +515,7 @@ func TestShutdownClosesLinkAndConn(t *testing.T) {
+ 	c := &Client{
+ 		ln:     ln,
+ 		cipher: cipher,
+-		conn:   muxconn.New(ln, cipher),
++		conn:   muxconn.NewPeerConn(muxconn.NewToken(), cipher, muxconn.ADUp, ln.Send, ln.CanSend),
+ 	}
+ 	c.shutdown()
+ 	if !ln.closed {
+diff --git a/internal/crypto/chacha.go b/internal/crypto/chacha.go
+index 686d8b8..25c6a98 100644
+--- a/internal/crypto/chacha.go
++++ b/internal/crypto/chacha.go
+@@ -39,17 +39,28 @@ func NewCipher(keyStr string) (*Cipher, error) {
+ 
+ // Encrypt encrypts plaintext and prepends a random nonce.
+ func (c *Cipher) Encrypt(plaintext []byte) ([]byte, error) {
+-	nonce := make([]byte, c.aead.NonceSize())
++	return c.EncryptAD(plaintext, nil)
++}
++
++// EncryptAD is Encrypt with additional authenticated data. A message sealed
++// with one ad only opens with the same ad, which keeps message kinds apart.
++func (c *Cipher) EncryptAD(plaintext, ad []byte) ([]byte, error) {
++	nonce := make([]byte, c.aead.NonceSize(), c.aead.NonceSize()+len(plaintext)+c.aead.Overhead())
+ 	if _, err := rand.Read(nonce); err != nil {
+ 		return nil, fmt.Errorf("failed to generate nonce: %w", err)
+ 	}
+ 
+ 	// Seal appends the ciphertext to the nonce
+-	return c.aead.Seal(nonce, nonce, plaintext, nil), nil
++	return c.aead.Seal(nonce, nonce, plaintext, ad), nil
+ }
+ 
+ // Decrypt decrypts ciphertext that has a nonce prepended.
+ func (c *Cipher) Decrypt(ciphertext []byte) ([]byte, error) {
++	return c.DecryptAD(ciphertext, nil)
++}
++
++// DecryptAD is Decrypt with additional authenticated data.
++func (c *Cipher) DecryptAD(ciphertext, ad []byte) ([]byte, error) {
+ 	nonceSize := c.aead.NonceSize()
+ 	if len(ciphertext) < nonceSize {
+ 		return nil, ErrCiphertextTooShort
+@@ -58,7 +69,7 @@ func (c *Cipher) Decrypt(ciphertext []byte) ([]byte, error) {
+ 	nonce := ciphertext[:nonceSize]
+ 	encrypted := ciphertext[nonceSize:]
+ 
+-	res, err := c.aead.Open(nil, nonce, encrypted, nil)
++	res, err := c.aead.Open(nil, nonce, encrypted, ad)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to decrypt: %w", err)
+ 	}
+diff --git a/internal/link/direct/direct.go b/internal/link/direct/direct.go
+index 0b40d5f..1ea0f3a 100644
+--- a/internal/link/direct/direct.go
++++ b/internal/link/direct/direct.go
+@@ -21,6 +21,7 @@ func New(ctx context.Context, cfg link.Config) (link.Link, error) {
+ 		ClientID:        cfg.ClientID,
+ 		Name:            cfg.Name,
+ 		OnData:          cfg.OnData,
++		OnDataFrom:      cfg.OnDataFrom,
+ 		DNSServer:       cfg.DNSServer,
+ 		ProxyAddr:       cfg.ProxyAddr,
+ 		ProxyPort:       cfg.ProxyPort,
+@@ -76,3 +77,18 @@ func (d *directLink) WatchConnection(ctx context.Context) {
+ 	d.transport.WatchConnection(ctx)
+ }
+ func (d *directLink) CanSend() bool { return d.transport.CanSend() }
++
++// SendTo sends to one participant when the transport supports addressing,
++// otherwise it broadcasts.
++func (d *directLink) SendTo(dest string, data []byte) error {
++	as, ok := d.transport.(interface {
++		SendTo(dest string, data []byte) error
++	})
++	if !ok {
++		return d.Send(data)
++	}
++	if err := as.SendTo(dest, data); err != nil {
++		return fmt.Errorf("transport send to: %w", err)
++	}
++	return nil
++}
+diff --git a/internal/link/link.go b/internal/link/link.go
+index 23606a2..a1cd118 100644
+--- a/internal/link/link.go
++++ b/internal/link/link.go
+@@ -31,6 +31,7 @@ type Config struct {
+ 	ClientID        string
+ 	Name            string
+ 	OnData          func([]byte)
++	OnDataFrom      func(from string, data []byte) // receive with sender identity (addressing-aware carriers)
+ 	DNSServer       string
+ 	ProxyAddr       string
+ 	ProxyPort       int
+diff --git a/internal/muxconn/conn.go b/internal/muxconn/conn.go
+index bbcbb9c..0242ac9 100644
+--- a/internal/muxconn/conn.go
++++ b/internal/muxconn/conn.go
+@@ -34,6 +34,7 @@ var ErrClosed = errors.New("muxconn: closed")
+ // Conn is an io.ReadWriteCloser over a link.Link with optional AEAD wrapping.
+ type Conn struct {
+ 	ln     link.Link
++	sendFn func([]byte) error // overrides ln.Send when set
+ 	cipher *crypto.Cipher
+ 
+ 	mu     sync.Mutex
+@@ -110,7 +111,11 @@ func (c *Conn) Write(p []byte) (int, error) {
+ 	if err != nil {
+ 		return 0, fmt.Errorf("encrypt: %w", err)
+ 	}
+-	if err := c.ln.Send(enc); err != nil {
++	send := c.ln.Send
++	if c.sendFn != nil {
++		send = c.sendFn
++	}
++	if err := send(enc); err != nil {
+ 		return 0, fmt.Errorf("send: %w", err)
+ 	}
+ 	return len(p), nil
+@@ -133,3 +138,11 @@ func (c *Conn) isClosed() bool {
+ 	defer c.mu.Unlock()
+ 	return c.closed
+ }
++
++// NewWithSend is New with a custom sender for the encrypted messages (for
++// example one that addresses a single room participant).
++func NewWithSend(ln link.Link, cipher *crypto.Cipher, send func([]byte) error) *Conn {
++	c := New(ln, cipher)
++	c.sendFn = send
++	return c
++}
+diff --git a/internal/muxconn/room.go b/internal/muxconn/room.go
+new file mode 100644
+index 0000000..d080d60
+--- /dev/null
++++ b/internal/muxconn/room.go
+@@ -0,0 +1,516 @@
++package muxconn
++
++// Room protocol (wire v2): several clients share one room with one server.
++//
++// Every link message is
++//
++//	nonce(24) | XChaCha20-Poly1305(header | payload, ad)
++//	header = token(8) | kind(1) | ack(8) | off(8)   (integers big endian)
++//
++// token names one client smux session (random, chosen by the client). The
++// server runs a smux session per token and the client drops messages that
++// carry another token. ad is ADUp for client->server and ADDown for
++// server->client, so a message can never be taken for one going the other
++// way, nor for a legacy v1 message (sealed with no ad).
++//
++// off is the number of payload bytes the sender had sent in this session
++// before this message; ack echoes the highest off+len the sender has received
++// from its peer. A writer keeps at most cwnd unacknowledged bytes in flight
++// (see Flow control below). Without it the SFU queues megabytes and every new
++// request waits behind them: during a 4-stream download a 1 KB request took
++// 6-20 s and often failed; with it, 1.5-2 s at ~10% less throughput. Because
++// acks echo the sender's own offsets, a lost message or a receiver that
++// restarted its session cannot wedge the window.
++
++import (
++	"crypto/rand"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"runtime"
++	"sort"
++	"sync"
++	"time"
++
++	"github.com/openlibrecommunity/olcrtc/internal/crypto"
++	"github.com/openlibrecommunity/olcrtc/internal/logger"
++)
++
++// TokenSize is the length of a session token.
++const TokenSize = 8
++
++const (
++	headerSize = TokenSize + 1 + 8 + 8
++
++	// KindData carries smux bytes (and a piggybacked ack).
++	KindData byte = 0
++	// KindAck carries only an ack.
++	KindAck byte = 1
++)
++
++// Directions of the room protocol, used as AEAD associated data.
++var (
++	ADUp   = []byte("olcrtc/2/up")
++	ADDown = []byte("olcrtc/2/down")
++)
++
++// ErrStalled is returned by Write when the peer stopped acknowledging data.
++var ErrStalled = errors.New("muxconn: peer stopped acknowledging")
++
++// ErrShortMessage is returned by Open for a message without a full header.
++var ErrShortMessage = errors.New("muxconn: short room message")
++
++// Token identifies one client session in a room.
++type Token [TokenSize]byte
++
++// NewToken returns a random token.
++func NewToken() Token {
++	var t Token
++	_, _ = rand.Read(t[:])
++	return t
++}
++
++// Message is one decoded room-protocol message.
++type Message struct {
++	Token   Token
++	Kind    byte
++	Ack     uint64
++	Off     uint64
++	Payload []byte
++}
++
++// Seal encodes and encrypts one room-protocol message.
++func Seal(c *crypto.Cipher, ad []byte, m Message) ([]byte, error) {
++	pt := make([]byte, headerSize+len(m.Payload))
++	copy(pt, m.Token[:])
++	pt[TokenSize] = m.Kind
++	binary.BigEndian.PutUint64(pt[TokenSize+1:], m.Ack)
++	binary.BigEndian.PutUint64(pt[TokenSize+9:], m.Off)
++	copy(pt[headerSize:], m.Payload)
++	ct, err := c.EncryptAD(pt, ad)
++	if err != nil {
++		return nil, fmt.Errorf("seal: %w", err)
++	}
++	return ct, nil
++}
++
++// Open decrypts and decodes one room-protocol message.
++func Open(c *crypto.Cipher, ad []byte, ct []byte) (Message, error) {
++	pt, err := c.DecryptAD(ct, ad)
++	if err != nil {
++		return Message{}, fmt.Errorf("open: %w", err)
++	}
++	if len(pt) < headerSize {
++		return Message{}, ErrShortMessage
++	}
++	var m Message
++	copy(m.Token[:], pt[:TokenSize])
++	m.Kind = pt[TokenSize]
++	m.Ack = binary.BigEndian.Uint64(pt[TokenSize+1:])
++	m.Off = binary.BigEndian.Uint64(pt[TokenSize+9:])
++	m.Payload = pt[headerSize:]
++	return m, nil
++}
++
++const (
++	ackEvery = 32 * 1024             // ack at once after this many unacked bytes
++	ackDelay = 20 * time.Millisecond // otherwise ack after this delay
++
++	stallTimeout = 20 * time.Second // no ack progress with data in flight
++)
++
++// PeerConn is an io.ReadWriteCloser for one smux session of the room
++// protocol. Deliver feeds it messages addressed to its token; Write seals
++// smux bytes and hands them to send.
++type PeerConn struct {
++	token   Token
++	cipher  *crypto.Cipher
++	ad      []byte // direction of the messages this side sends
++	send    func([]byte) error
++	canSend func() bool
++
++	mu         sync.Mutex
++	cond       *sync.Cond
++	buf        []byte
++	closed     bool
++	rxEnd      uint64 // off+len of the last data message received
++	ackedOut   uint64 // last ack value sent to the peer
++	ackPending bool
++
++	fc *flow
++}
++
++// NewPeerConn creates a room-protocol conn. ad is the direction this side
++// sends in (ADUp on a client, ADDown on the server); send delivers a sealed
++// message to the link; canSend reports link back-pressure.
++func NewPeerConn(token Token, cipher *crypto.Cipher, ad []byte, send func([]byte) error, canSend func() bool) *PeerConn {
++	c := &PeerConn{token: token, cipher: cipher, ad: ad, send: send, canSend: canSend, fc: newFlow()}
++	c.cond = sync.NewCond(&c.mu)
++	return c
++}
++
++// Token returns the session token.
++func (c *PeerConn) Token() Token { return c.token }
++
++// Deliver hands one decoded message for this session to the conn.
++func (c *PeerConn) Deliver(m Message) {
++	c.fc.onAck(m.Ack)
++	if m.Kind != KindData || len(m.Payload) == 0 {
++		return
++	}
++	c.mu.Lock()
++	if c.closed {
++		c.mu.Unlock()
++		return
++	}
++	c.buf = append(c.buf, m.Payload...)
++	// The link is ordered, so the last offset is the highest one; a smaller
++	// one means the peer restarted its side of the session.
++	c.rxEnd = m.Off + uint64(len(m.Payload))
++	ackNow := c.rxEnd < c.ackedOut || c.rxEnd-c.ackedOut >= ackEvery
++	if !ackNow && !c.ackPending {
++		c.ackPending = true
++		time.AfterFunc(ackDelay, c.flushAck)
++	}
++	c.cond.Broadcast()
++	c.mu.Unlock()
++	if ackNow {
++		c.sendAck()
++	}
++}
++
++func (c *PeerConn) flushAck() {
++	c.mu.Lock()
++	c.ackPending = false
++	c.mu.Unlock()
++	c.sendAck()
++}
++
++func (c *PeerConn) sendAck() {
++	c.mu.Lock()
++	if c.closed || c.rxEnd == c.ackedOut {
++		c.mu.Unlock()
++		return
++	}
++	ack := c.rxEnd
++	c.ackedOut = ack
++	c.mu.Unlock()
++	msg, err := Seal(c.cipher, c.ad, Message{Token: c.token, Kind: KindAck, Ack: ack})
++	if err == nil {
++		err = c.send(msg)
++	}
++	if err != nil {
++		logger.Debugf("muxconn: ack send failed: %v", err)
++	}
++}
++
++// takeAck returns the ack to piggyback on an outgoing data message.
++func (c *PeerConn) takeAck() uint64 {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	c.ackedOut = c.rxEnd
++	return c.rxEnd
++}
++
++// Read implements io.Reader. Blocks until at least one byte is available.
++func (c *PeerConn) Read(p []byte) (int, error) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	for !c.closed && len(c.buf) == 0 {
++		c.cond.Wait()
++	}
++	if len(c.buf) == 0 {
++		return 0, io.EOF
++	}
++	n := copy(p, c.buf)
++	c.buf = c.buf[n:]
++	return n, nil
++}
++
++// Write seals p (one smux frame) and sends it once the flow-control window
++// and the link allow.
++func (c *PeerConn) Write(p []byte) (int, error) {
++	if c.isClosed() {
++		return 0, ErrClosed
++	}
++	if err := c.fc.wait(c.isClosed); err != nil {
++		return 0, err
++	}
++	for attempt := 0; !c.canSend(); attempt++ {
++		if c.isClosed() {
++			return 0, ErrClosed
++		}
++		if attempt < 200 {
++			runtime.Gosched()
++			continue
++		}
++		time.Sleep(2 * time.Millisecond)
++	}
++	off := c.fc.onSent(len(p))
++	msg, err := Seal(c.cipher, c.ad, Message{Token: c.token, Kind: KindData, Ack: c.takeAck(), Off: off, Payload: p})
++	if err != nil {
++		return 0, err
++	}
++	if err := c.send(msg); err != nil {
++		return 0, fmt.Errorf("send: %w", err)
++	}
++	return len(p), nil
++}
++
++// Close unblocks pending Read/Write calls.
++func (c *PeerConn) Close() error {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if c.closed {
++		return nil
++	}
++	c.closed = true
++	c.cond.Broadcast()
++	c.fc.signal()
++	return nil
++}
++
++func (c *PeerConn) isClosed() bool {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return c.closed
++}
++
++// Flow control.
++//
++// The SFU path delivers in bursts with pauses between them, so a window
++// derived from bandwidth x min RTT settles at its floor (the pauses look
++// like extra RTT) while a fixed large window builds a queue of many seconds.
++// The window is therefore delay-based: once per interval (about one min RTT)
++// the smallest RTT seen in the interval is compared with the path minimum.
++// An SFU pause inflates only some samples of an interval; a standing queue
++// of our own inflates all of them.
++
++const (
++	initialCwnd = 128 * 1024
++	minCwnd     = 48 * 1024
++	maxCwnd     = 4 * 1024 * 1024
++	probeCwnd   = 48 * 1024 // while re-measuring the min RTT
++	maxProbe    = 4 * time.Second
++
++	// The window grows while our own queue adds less than targetQueue/2 to
++	// the path's min RTT and shrinks above targetQueue.
++	targetQueue = 400 * time.Millisecond
++	minInterval = 200 * time.Millisecond
++	rateAvg     = 2 * time.Second
++
++	minRTTWindow = 10 * time.Second // min RTT is re-measured this often
++	maxSamples   = 4096
++)
++
++type flowSample struct {
++	end uint64 // cumulative sent bytes after this message
++	at  time.Time
++}
++
++type flow struct {
++	mu           sync.Mutex
++	sent, acked  uint64
++	lastProgress time.Time
++	samples      []flowSample
++
++	minRTT     time.Duration
++	minRTTAt   time.Time
++	probing    bool
++	probeStart time.Time
++	drainedAt  time.Time // when in-flight data first fell to probeCwnd
++	probeEnd   time.Time
++	probeMin   time.Duration
++
++	cw         uint64
++	ivStart    time.Time
++	ivMinRTT   time.Duration
++	ivInflight uint64  // largest in-flight amount during the interval
++	ivAcked    uint64  // bytes acknowledged during the interval
++	rate       float64 // delivery rate, bytes/s, averaged over ~rateAvg
++
++	fixed bool // OLCRTC_FLOW=off: fixed maximal window (for experiments)
++
++	wake chan struct{}
++}
++
++func newFlow() *flow {
++	f := &flow{wake: make(chan struct{}, 1), cw: initialCwnd}
++	if os.Getenv("OLCRTC_FLOW") == "off" {
++		f.fixed, f.cw = true, maxCwnd
++	}
++	return f
++}
++
++func (f *flow) signal() {
++	select {
++	case f.wake <- struct{}{}:
++	default:
++	}
++}
++
++// onSent accounts n bytes about to be sent and returns their offset.
++func (f *flow) onSent(n int) uint64 {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	now := time.Now()
++	if f.sent == f.acked {
++		f.lastProgress = now
++	}
++	off := f.sent
++	f.sent += uint64(n)
++	if in := f.sent - f.acked; in > f.ivInflight {
++		f.ivInflight = in
++	}
++	f.samples = append(f.samples, flowSample{end: f.sent, at: now})
++	if len(f.samples) > maxSamples {
++		f.samples = f.samples[len(f.samples)-maxSamples:]
++	}
++	return off
++}
++
++func (f *flow) onAck(a uint64) {
++	f.mu.Lock()
++	// A valid ack ends one of our in-flight messages. Anything else is left
++	// over from the peer's previous session with us (for example the server
++	// dropped an idle session and started a new one for the same token) and
++	// would ack data that was never delivered.
++	i := sort.Search(len(f.samples), func(i int) bool { return f.samples[i].end >= a })
++	if a <= f.acked || a > f.sent || i == len(f.samples) || f.samples[i].end != a {
++		f.mu.Unlock()
++		return
++	}
++	now := time.Now()
++	f.ivAcked += a - f.acked
++	f.acked = a
++	f.lastProgress = now
++	last := f.samples[i]
++	f.onRTT(now, now.Sub(last.at), last.at)
++	f.samples = f.samples[i+1:]
++	f.mu.Unlock()
++	f.signal()
++}
++
++func (f *flow) onRTT(now time.Time, rtt time.Duration, sentAt time.Time) {
++	// While probing, only data sent after the queue drained shows the
++	// path's own delay.
++	if f.probing && !f.drainedAt.IsZero() && !sentAt.Before(f.drainedAt) &&
++		(f.probeMin == 0 || rtt < f.probeMin) {
++		f.probeMin = rtt
++	}
++	if f.minRTT == 0 || rtt <= f.minRTT {
++		f.minRTT = rtt
++		f.minRTTAt = now
++	}
++	if f.ivMinRTT == 0 || rtt < f.ivMinRTT {
++		f.ivMinRTT = rtt
++	}
++	f.adjust(now)
++}
++
++// adjust runs the window control once per interval. Called with f.mu held.
++func (f *flow) adjust(now time.Time) {
++	iv := max(f.minRTT, minInterval)
++	if f.ivStart.IsZero() {
++		f.ivStart = now
++		return
++	}
++	if now.Sub(f.ivStart) < iv || f.ivMinRTT == 0 || f.probing || f.fixed {
++		return
++	}
++	queue := f.ivMinRTT - f.minRTT
++	// The SFU releases queued data in bursts, so the newest messages of a
++	// burst show a low RTT even while a backlog builds. The window therefore
++	// grows only up to twice what the path has actually delivered per min
++	// RTT, averaged over seconds (acks clump too: one interval can show 3x
++	// the sustained rate).
++	el := now.Sub(f.ivStart).Seconds()
++	f.rate += min(el/rateAvg.Seconds(), 1) * (float64(f.ivAcked)/el - f.rate)
++	perRTT := uint64(f.rate * f.minRTT.Seconds())
++	switch {
++	case queue > targetQueue:
++		f.cw = f.cw * 4 / 5
++	case queue < targetQueue/2 && f.ivInflight >= f.cw/2 && 2*perRTT >= f.cw:
++		f.cw = f.cw * 9 / 8
++	}
++	f.cw = min(max(f.cw, minCwnd), maxCwnd)
++	f.ivStart, f.ivMinRTT, f.ivInflight, f.ivAcked = now, 0, f.sent-f.acked, 0
++}
++
++// cwnd returns the current window. Called with f.mu held.
++func (f *flow) cwnd(now time.Time) uint64 {
++	if f.fixed {
++		return f.cw
++	}
++	if !f.probing && f.minRTT > 0 && now.Sub(f.minRTTAt) > minRTTWindow {
++		// Drain our queue for a moment so the next RTT samples show the
++		// path's real minimum.
++		f.probing = true
++		f.probeStart = now
++		f.drainedAt, f.probeEnd = time.Time{}, time.Time{}
++		f.probeMin = 0
++	}
++	if f.probing {
++		if f.drainedAt.IsZero() && f.sent-f.acked <= probeCwnd {
++			f.drainedAt = now
++			f.probeEnd = now.Add(max(2*f.minRTT, 300*time.Millisecond))
++		}
++		done := (!f.probeEnd.IsZero() && !now.Before(f.probeEnd)) || now.Sub(f.probeStart) > maxProbe
++		if !done {
++			return probeCwnd
++		}
++		f.probing = false
++		if f.probeMin > 0 {
++			f.minRTT = min(f.probeMin, 2*f.minRTT)
++		}
++		f.minRTTAt = now
++	}
++	return f.cw
++}
++
++// wait blocks until the window allows another message.
++func (f *flow) wait(closed func() bool) error {
++	var t *time.Timer
++	defer func() {
++		if t != nil {
++			t.Stop()
++		}
++	}()
++	for {
++		f.mu.Lock()
++		now := time.Now()
++		inflight := f.sent - f.acked
++		if inflight < f.cwnd(now) {
++			f.mu.Unlock()
++			return nil
++		}
++		stalled := now.Sub(f.lastProgress) > stallTimeout
++		f.mu.Unlock()
++		if stalled {
++			return ErrStalled
++		}
++		if closed() {
++			return ErrClosed
++		}
++		if t == nil {
++			t = time.NewTimer(20 * time.Millisecond)
++		} else {
++			t.Reset(20 * time.Millisecond)
++		}
++		select {
++		case <-f.wake:
++		case <-t.C:
++		}
++	}
++}
++
++// Stats returns flow-control state for diagnostics.
++func (c *PeerConn) Stats() string {
++	f := c.fc
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	return fmt.Sprintf("inflight=%d cwnd=%d minrtt=%v",
++		f.sent-f.acked, f.cwnd(time.Now()), f.minRTT.Round(time.Millisecond))
++}
+diff --git a/internal/muxconn/room_test.go b/internal/muxconn/room_test.go
+new file mode 100644
+index 0000000..d637153
+--- /dev/null
++++ b/internal/muxconn/room_test.go
+@@ -0,0 +1,294 @@
++package muxconn
++
++import (
++	"bytes"
++	"crypto/rand"
++	"io"
++	"sync"
++	"testing"
++	"time"
++
++	cryptopkg "github.com/openlibrecommunity/olcrtc/internal/crypto"
++	"github.com/xtaci/smux"
++)
++
++func testCipher(t *testing.T) *cryptopkg.Cipher {
++	t.Helper()
++	c, err := cryptopkg.NewCipher("01234567890123456789012345678901")
++	if err != nil {
++		t.Fatalf("NewCipher() error = %v", err)
++	}
++	return c
++}
++
++func TestSealOpenRoundTripAndDirections(t *testing.T) {
++	c := testCipher(t)
++	m := Message{Token: NewToken(), Kind: KindData, Ack: 7, Off: 42, Payload: []byte("hello")}
++	ct, err := Seal(c, ADUp, m)
++	if err != nil {
++		t.Fatalf("Seal() error = %v", err)
++	}
++	got, err := Open(c, ADUp, ct)
++	if err != nil {
++		t.Fatalf("Open() error = %v", err)
++	}
++	if got.Token != m.Token || got.Kind != m.Kind || got.Ack != 7 || got.Off != 42 || string(got.Payload) != "hello" {
++		t.Fatalf("Open() = %+v, want %+v", got, m)
++	}
++	if _, err := Open(c, ADDown, ct); err == nil {
++		t.Fatal("an up message opened as a down message")
++	}
++	if _, err := c.Decrypt(ct); err == nil {
++		t.Fatal("a room message opened as a legacy message")
++	}
++	legacy, _ := c.Encrypt([]byte("legacy frame bytes here"))
++	if _, err := Open(c, ADUp, legacy); err == nil {
++		t.Fatal("a legacy message opened as a room message")
++	}
++}
++
++// pipe delivers sealed messages between two PeerConns with a fixed delay,
++// in order, optionally dropping some.
++type pipe struct {
++	mu    sync.Mutex
++	drop  func(n int) bool
++	n     int
++	delay time.Duration
++	q     chan queued
++}
++
++type queued struct {
++	msg []byte
++	at  time.Time
++}
++
++func newPipe(c *cryptopkg.Cipher, ad []byte, delay time.Duration, to func() *PeerConn) *pipe {
++	p := &pipe{q: make(chan queued, 100000), delay: delay}
++	go func() {
++		for e := range p.q {
++			time.Sleep(time.Until(e.at))
++			m, err := Open(c, ad, e.msg)
++			if err != nil {
++				continue
++			}
++			to().Deliver(m)
++		}
++	}()
++	return p
++}
++
++func (p *pipe) send(msg []byte) error {
++	p.mu.Lock()
++	p.n++
++	drop := p.drop != nil && p.drop(p.n)
++	p.mu.Unlock()
++	if !drop {
++		p.q <- queued{msg: append([]byte(nil), msg...), at: time.Now().Add(p.delay)}
++	}
++	return nil
++}
++
++func roomPair(t *testing.T, delay time.Duration) (cli, srv *PeerConn, up, down *pipe) {
++	t.Helper()
++	c := testCipher(t)
++	tok := NewToken()
++	up = newPipe(c, ADUp, delay, func() *PeerConn { return srv })
++	down = newPipe(c, ADDown, delay, func() *PeerConn { return cli })
++	cli = NewPeerConn(tok, c, ADUp, up.send, func() bool { return true })
++	srv = NewPeerConn(tok, c, ADDown, down.send, func() bool { return true })
++	return cli, srv, up, down
++}
++
++func smuxCfg() *smux.Config {
++	cfg := smux.DefaultConfig()
++	cfg.Version = 2
++	cfg.KeepAliveDisabled = true
++	cfg.MaxFrameSize = 12000
++	cfg.MaxReceiveBuffer = 16 * 1024 * 1024
++	cfg.MaxStreamBuffer = 1024 * 1024
++	return cfg
++}
++
++func TestPeerConnCarriesSmuxBothWays(t *testing.T) {
++	cli, srv, _, _ := roomPair(t, 10*time.Millisecond)
++	cs, err := smux.Client(cli, smuxCfg())
++	if err != nil {
++		t.Fatal(err)
++	}
++	ss, err := smux.Server(srv, smuxCfg())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer cs.Close()
++	defer ss.Close()
++
++	payload := make([]byte, 3*1024*1024)
++	_, _ = rand.Read(payload)
++
++	finished := make(chan struct{})
++	defer close(finished)
++	go func() {
++		st, err := ss.AcceptStream()
++		if err != nil {
++			return
++		}
++		// Hold the stream until the client is done: smux closes a Stream
++		// (sending FIN) from a finalizer once it becomes unreachable.
++		defer func() { <-finished; _ = st.Close() }()
++		buf, err := io.ReadAll(io.LimitReader(st, int64(len(payload))))
++		if err != nil {
++			return
++		}
++		_, _ = st.Write(buf) // echo back
++	}()
++
++	st, err := cs.OpenStream()
++	if err != nil {
++		t.Fatal(err)
++	}
++	go func() {
++		_, _ = st.Write(payload)
++	}()
++	done := make(chan []byte)
++	go func() {
++		got := make([]byte, len(payload))
++		n, _ := io.ReadFull(st, got)
++		done <- got[:n]
++	}()
++	select {
++	case got := <-done:
++		if !bytes.Equal(got, payload) {
++			t.Fatalf("echo mismatch: got %d bytes", len(got))
++		}
++	case <-time.After(60 * time.Second):
++		t.Fatal("transfer timed out")
++	}
++	if s := cli.Stats(); s == "" {
++		t.Fatal("no stats")
++	}
++}
++
++func TestFlowWindowLimitsInflight(t *testing.T) {
++	cli, srv, _, _ := roomPair(t, 50*time.Millisecond)
++	_ = srv
++	// Nobody reads on srv's side beyond Deliver; acks still flow back.
++	chunk := make([]byte, 12000)
++	maxInflight := uint64(0)
++	deadline := time.Now().Add(3 * time.Second)
++	for time.Now().Before(deadline) {
++		if _, err := cli.Write(chunk); err != nil {
++			t.Fatalf("Write() error = %v", err)
++		}
++		cli.fc.mu.Lock()
++		if in := cli.fc.sent - cli.fc.acked; in > maxInflight {
++			maxInflight = in
++		}
++		cli.fc.mu.Unlock()
++	}
++	if maxInflight > maxCwnd+12000 {
++		t.Fatalf("inflight %d above max window", maxInflight)
++	}
++	cli.fc.mu.Lock()
++	rtt := cli.fc.minRTT
++	cli.fc.mu.Unlock()
++	if rtt < 90*time.Millisecond || rtt > 400*time.Millisecond {
++		t.Fatalf("min RTT %v, want about 100ms", rtt)
++	}
++}
++
++func TestFlowSurvivesLostMessages(t *testing.T) {
++	cli, _, up, _ := roomPair(t, 5*time.Millisecond)
++	up.drop = func(n int) bool { return n%7 == 3 } // lose some data messages
++	chunk := make([]byte, 12000)
++	done := make(chan error, 1)
++	go func() {
++		for i := 0; i < 400; i++ { // 4.8 MB, far above any window
++			if _, err := cli.Write(chunk); err != nil {
++				done <- err
++				return
++			}
++		}
++		done <- nil
++	}()
++	select {
++	case err := <-done:
++		if err != nil {
++			t.Fatalf("Write() error = %v", err)
++		}
++	case <-time.After(30 * time.Second):
++		t.Fatal("window wedged after message loss")
++	}
++}
++
++func TestReceiverRestartDoesNotWedgeSender(t *testing.T) {
++	c := testCipher(t)
++	tok := NewToken()
++	var srv *PeerConn
++	var srvMu sync.Mutex
++	cur := func() *PeerConn { srvMu.Lock(); defer srvMu.Unlock(); return srv }
++	var cli *PeerConn
++	up := newPipe(c, ADUp, 2*time.Millisecond, cur)
++	down := newPipe(c, ADDown, 2*time.Millisecond, func() *PeerConn { return cli })
++	cli = NewPeerConn(tok, c, ADUp, up.send, func() bool { return true })
++	srv = NewPeerConn(tok, c, ADDown, down.send, func() bool { return true })
++
++	chunk := make([]byte, 12000)
++	for i := 0; i < 100; i++ {
++		if _, err := cli.Write(chunk); err != nil {
++			t.Fatal(err)
++		}
++	}
++	srvMu.Lock()
++	srv = NewPeerConn(tok, c, ADDown, down.send, func() bool { return true }) // server lost its state
++	srvMu.Unlock()
++	done := make(chan error, 1)
++	go func() {
++		for i := 0; i < 300; i++ {
++			if _, err := cli.Write(chunk); err != nil {
++				done <- err
++				return
++			}
++		}
++		done <- nil
++	}()
++	select {
++	case err := <-done:
++		if err != nil {
++			t.Fatalf("Write() error = %v", err)
++		}
++	case <-time.After(20 * time.Second):
++		t.Fatal("sender wedged after receiver restart")
++	}
++}
++
++func TestDeliverIgnoresAfterClose(t *testing.T) {
++	cli, _, _, _ := roomPair(t, time.Millisecond)
++	_ = cli.Close()
++	cli.Deliver(Message{Kind: KindData, Payload: []byte("x")})
++	if _, err := cli.Read(make([]byte, 1)); err != io.EOF {
++		t.Fatalf("Read() after close = %v, want EOF", err)
++	}
++	if _, err := cli.Write([]byte("x")); err == nil {
++		t.Fatal("Write() after close succeeded")
++	}
++}
++
++func TestFlowIgnoresStaleAcks(t *testing.T) {
++	f := newFlow()
++	for i := 0; i < 3; i++ {
++		f.onSent(1000)
++	}
++	f.onAck(5_000_000) // left over from a previous session: beyond what we sent
++	f.onAck(1500)      // not the end of any message we sent
++	if f.acked != 0 {
++		t.Fatalf("stale ack accepted: acked=%d", f.acked)
++	}
++	f.onAck(2000)
++	if f.acked != 2000 || len(f.samples) != 1 {
++		t.Fatalf("valid ack: acked=%d samples=%d, want 2000 and 1", f.acked, len(f.samples))
++	}
++	f.onAck(1000) // old, already covered
++	if f.acked != 2000 {
++		t.Fatalf("ack went backwards: %d", f.acked)
++	}
++}
+diff --git a/internal/provider/jazz/datapacket.go b/internal/provider/jazz/datapacket.go
+index 7614fb8..76802ab 100644
+--- a/internal/provider/jazz/datapacket.go
++++ b/internal/provider/jazz/datapacket.go
+@@ -35,9 +35,19 @@ func encodeField(fieldNumber int, wireType int, data []byte) []byte {
+ 
+ // EncodeDataPacket wraps a payload into a SaluteJazz data packet.
+ func EncodeDataPacket(payload []byte) []byte {
++	return EncodeDataPacketTo(payload, "")
++}
++
++// EncodeDataPacketTo wraps a payload into a data packet addressed to one
++// participant identity (UserPacket.destination_identities, field 6). The SFU
++// then forwards it to that participant only. An empty dest broadcasts.
++func EncodeDataPacketTo(payload []byte, dest string) []byte {
+ 	msgID := uuid.New().String()
+ 
+ 	userFields := encodeField(2, 2, payload)
++	if dest != "" {
++		userFields = append(userFields, encodeField(6, 2, []byte(dest))...)
++	}
+ 	userFields = append(userFields, encodeField(8, 2, []byte(msgID))...)
+ 
+ 	dp := encodeField(1, 0, encodeVarint(0))
+@@ -54,6 +64,24 @@ func readVarint(r io.ByteReader) (uint64, error) {
+ 	return val, nil
+ }
+ 
++// DecodeDataPacketFrom extracts the payload and the sender's participant
++// identity (UserPacket.participant_identity, field 5, filled in by the SFU).
++// from is empty when the SFU did not stamp the packet.
++func DecodeDataPacketFrom(raw []byte) (payload []byte, from string, ok bool) {
++	userData, ok := parseFields(raw, 2)
++	if !ok {
++		return nil, "", false
++	}
++	payload, ok = parseFields(userData, 2)
++	if !ok {
++		return nil, "", false
++	}
++	if ident, found := parseFields(userData, 5); found {
++		from = string(ident)
++	}
++	return payload, from, true
++}
++
+ // DecodeDataPacket extracts the payload from a SaluteJazz data packet.
+ func DecodeDataPacket(raw []byte) ([]byte, bool) {
+ 	userData, ok := parseFields(raw, 2)
+diff --git a/internal/provider/jazz/peer.go b/internal/provider/jazz/peer.go
+index 63cce68..6a29480 100644
+--- a/internal/provider/jazz/peer.go
++++ b/internal/provider/jazz/peer.go
+@@ -22,6 +22,10 @@ import (
+ const (
+ 	maxDataChannelMessageSize = 12288
+ 	sendDelay                 = 2 * time.Millisecond
++	// CanSend reports false above these marks, so writers wait instead of
++	// piling megabytes into the local SCTP buffer.
++	sendQueueHighWater = 8
++	dcBufferHighWater  = 128 * 1024
+ 
+ 	keyRoomID    = "roomId"
+ 	keyEvent     = "event"
+@@ -46,6 +50,7 @@ type Peer struct {
+ 	pcPub           *webrtc.PeerConnection
+ 	dc              *webrtc.DataChannel
+ 	onData          func([]byte)
++	onDataFrom      func(from string, data []byte)
+ 	onReconnect     func(*webrtc.DataChannel)
+ 	shouldReconnect func() bool
+ 	reconnectCh     chan struct{}
+@@ -393,21 +398,31 @@ func (p *Peer) onPublisherConnectionStateChange(state webrtc.PeerConnectionState
+ func (p *Peer) handleIncomingMessage(data []byte, source string) {
+ 	logger.Verbosef("[Jazz] Received %d bytes on %s DC (raw)", len(data), source)
+ 
+-	payload, ok := DecodeDataPacket(data)
++	payload, from, ok := DecodeDataPacketFrom(data)
+ 	if !ok {
+ 		logger.Debugf("[Jazz] Failed to decode DataPacket, trying raw")
+-		if p.onData != nil && len(data) > 0 {
+-			p.onData(data)
+-		}
++		payload, from = data, ""
++	} else {
++		logger.Verbosef("[Jazz] Decoded DataPacket: %d bytes payload from %q", len(payload), from)
++	}
++	if len(payload) == 0 {
+ 		return
+ 	}
+-
+-	logger.Verbosef("[Jazz] Decoded DataPacket: %d bytes payload", len(payload))
+-	if p.onData != nil && len(payload) > 0 {
++	if p.onDataFrom != nil {
++		p.onDataFrom(from, payload)
++		return
++	}
++	if p.onData != nil {
+ 		p.onData(payload)
+ 	}
+ }
+ 
++// SetOnDataFrom registers a receive callback that also gets the sender's
++// participant identity. It takes precedence over the onData callback.
++func (p *Peer) SetOnDataFrom(fn func(from string, data []byte)) {
++	p.onDataFrom = fn
++}
++
+ func (p *Peer) handleSignaling(_ context.Context) {
+ 	for {
+ 		var msg map[string]any
+@@ -611,8 +626,14 @@ func (p *Peer) updateWSDeadline() {
+ 	p.wsMu.Unlock()
+ }
+ 
+-// Send queues data for transmission.
++// Send queues data for transmission to every participant of the room.
+ func (p *Peer) Send(data []byte) error {
++	return p.SendTo("", data)
++}
++
++// SendTo queues data for one participant identity (empty dest broadcasts).
++// The queue holds ready-to-send DataPackets.
++func (p *Peer) SendTo(dest string, data []byte) error {
+ 	if p.dc == nil || p.dc.ReadyState() != webrtc.DataChannelStateOpen {
+ 		return provider.ErrDataChannelNotReady
+ 	}
+@@ -621,8 +642,14 @@ func (p *Peer) Send(data []byte) error {
+ 		return provider.ErrSendQueueClosed
+ 	}
+ 
++	if len(data) > maxDataChannelMessageSize {
++		logger.Debugf("[Jazz] Message too large: %d bytes (max %d)", len(data), maxDataChannelMessageSize)
++		return nil
++	}
++	encoded := EncodeDataPacketTo(data, dest)
++
+ 	select {
+-	case p.sendQueue <- data:
++	case p.sendQueue <- encoded:
+ 		return nil
+ 	case <-time.After(50 * time.Millisecond):
+ 		return provider.ErrSendQueueTimeout
+@@ -636,14 +663,8 @@ func (p *Peer) processSendQueue() {
+ 			return
+ 		case <-p.closeCh:
+ 			return
+-		case data := <-p.sendQueue:
+-			if len(data) > maxDataChannelMessageSize {
+-				logger.Debugf("[Jazz] Message too large: %d bytes (max %d)", len(data), maxDataChannelMessageSize)
+-				continue
+-			}
+-
+-			encoded := EncodeDataPacket(data)
+-			logger.Verbosef("[Jazz] Sending %d bytes (encoded to %d bytes)", len(data), len(encoded))
++		case encoded := <-p.sendQueue:
++			logger.Verbosef("[Jazz] Sending %d bytes", len(encoded))
+ 
+ 			if err := p.dc.Send(encoded); err != nil {
+ 				logger.Debugf("send error: %v", err)
+@@ -746,7 +767,7 @@ func (p *Peer) WatchConnection(ctx context.Context) {
+ 
+ // CanSend checks if data can be sent.
+ func (p *Peer) CanSend() bool {
+-	if p.onData == nil {
++	if p.onData == nil && p.onDataFrom == nil {
+ 		if p.hasLocalVideoTracks() {
+ 			return !p.closed.Load() && p.subscriberReady.Load() && p.publisherReady.Load()
+ 		}
+@@ -755,7 +776,9 @@ func (p *Peer) CanSend() bool {
+ 	if p.dc == nil || p.dc.ReadyState() != webrtc.DataChannelStateOpen {
+ 		return false
+ 	}
+-	return len(p.sendQueue) < 4000
++	// Back-pressure on the SCTP buffer too: pion buffers without limit, and
++	// everything queued here delays every other stream behind it.
++	return len(p.sendQueue) < sendQueueHighWater && p.dc.BufferedAmount() < dcBufferHighWater
+ }
+ 
+ // GetSendQueue returns the transmission queue.
+diff --git a/internal/provider/jazz/provider.go b/internal/provider/jazz/provider.go
+index e5c8f8c..01c3b92 100644
+--- a/internal/provider/jazz/provider.go
++++ b/internal/provider/jazz/provider.go
+@@ -20,6 +20,10 @@ func New(ctx context.Context, cfg provider.Config) (provider.Provider, error) {
+ 		return nil, fmt.Errorf("create jazz peer: %w", err)
+ 	}
+ 
++	if cfg.OnDataFrom != nil {
++		peer.SetOnDataFrom(cfg.OnDataFrom)
++	}
++
+ 	return &jazzProvider{peer: peer}, nil
+ }
+ 
+@@ -82,3 +86,8 @@ func (j *jazzProvider) AddVideoTrack(track webrtc.TrackLocal) error {
+ func (j *jazzProvider) SetVideoTrackHandler(cb func(*webrtc.TrackRemote, *webrtc.RTPReceiver)) {
+ 	j.peer.SetVideoTrackHandler(cb)
+ }
++
++// SendTo sends data to one participant identity (empty dest broadcasts).
++func (j *jazzProvider) SendTo(dest string, data []byte) error {
++	return j.peer.SendTo(dest, data)
++}
+diff --git a/internal/provider/provider.go b/internal/provider/provider.go
+index 600a90d..631a34f 100644
+--- a/internal/provider/provider.go
++++ b/internal/provider/provider.go
+@@ -41,10 +41,11 @@ type VideoTrackCapable interface {
+ 
+ // Config holds common configuration for all providers.
+ type Config struct {
+-	RoomURL   string
+-	Name      string
+-	OnData    func([]byte)
+-	DNSServer string
+-	ProxyAddr string
+-	ProxyPort int
++	RoomURL    string
++	Name       string
++	OnData     func([]byte)
++	OnDataFrom func(from string, data []byte) // receive with sender identity (addressing-aware carriers)
++	DNSServer  string
++	ProxyAddr  string
++	ProxyPort  int
+ }
+diff --git a/internal/server/room.go b/internal/server/room.go
+new file mode 100644
+index 0000000..be5667b
+--- /dev/null
++++ b/internal/server/room.go
+@@ -0,0 +1,183 @@
++package server
++
++import (
++	"context"
++	"os"
++	"sync/atomic"
++	"time"
++
++	"github.com/openlibrecommunity/olcrtc/internal/logger"
++	"github.com/openlibrecommunity/olcrtc/internal/muxconn"
++	"github.com/xtaci/smux"
++)
++
++const (
++	maxRoomPeers = 256
++	// A peer session with no streams is dropped after this much silence,
++	// any peer session after peerHardIdle.
++	peerIdle     = 3 * time.Minute
++	peerHardIdle = 30 * time.Minute
++)
++
++// roomPeer is the server side of one client session of the room protocol.
++type roomPeer struct {
++	token  muxconn.Token
++	conn   *muxconn.PeerConn
++	sess   *smux.Session
++	dest   atomic.Value // participant identity to answer
++	lastRx atomic.Int64 // unix nanoseconds
++}
++
++func (p *roomPeer) destination() string {
++	d, _ := p.dest.Load().(string)
++	return d
++}
++
++// onDataFrom receives one link message and its sender's identity ("" when
++// the carrier cannot tell). Room-protocol messages go to the sender's
++// session; anything else is fed to the legacy single session.
++func (s *Server) onDataFrom(from string, data []byte) {
++	if m, err := muxconn.Open(s.cipher, muxconn.ADUp, data); err == nil {
++		p := s.roomPeer(m.Token, from)
++		if p == nil {
++			return
++		}
++		if from != "" {
++			p.dest.Store(from)
++		}
++		p.lastRx.Store(time.Now().UnixNano())
++		p.conn.Deliver(m)
++		return
++	}
++	if from != "" {
++		s.legacyDest.Store(from)
++	}
++	s.onData(data)
++}
++
++func (s *Server) roomPeer(tok muxconn.Token, from string) *roomPeer {
++	s.peersMu.Lock()
++	defer s.peersMu.Unlock()
++	if p := s.peers[tok]; p != nil {
++		return p
++	}
++	if s.peers == nil || s.runCtx == nil || s.runCtx.Err() != nil {
++		return nil
++	}
++	if len(s.peers) >= maxRoomPeers {
++		logger.Warnf("room: %d client sessions already, ignoring a new one", len(s.peers))
++		return nil
++	}
++	p := &roomPeer{token: tok}
++	p.dest.Store(from)
++	p.conn = muxconn.NewPeerConn(tok, s.cipher, muxconn.ADDown,
++		func(msg []byte) error { return s.sendTo(p.destination(), msg) },
++		s.ln.CanSend)
++	sess, err := smux.Server(p.conn, smuxConfig())
++	if err != nil {
++		logger.Warnf("room: smux server init failed: %v", err)
++		return nil
++	}
++	p.sess = sess
++	s.peers[tok] = p
++	logger.Infof("room: client session %x started (%d active)", tok[:4], len(s.peers))
++
++	s.wg.Add(1)
++	go func() {
++		defer s.wg.Done()
++		s.servePeer(p)
++	}()
++	return p
++}
++
++func (s *Server) servePeer(p *roomPeer) {
++	for {
++		stream, err := p.sess.AcceptStream()
++		if err != nil {
++			s.dropPeer(p, err.Error())
++			return
++		}
++		s.wg.Add(1)
++		go func() {
++			defer s.wg.Done()
++			s.handleStream(s.runCtx, stream)
++		}()
++	}
++}
++
++func (s *Server) dropPeer(p *roomPeer, reason string) {
++	s.peersMu.Lock()
++	owned := s.peers[p.token] == p
++	if owned {
++		delete(s.peers, p.token)
++	}
++	n := len(s.peers)
++	s.peersMu.Unlock()
++	_ = p.sess.Close()
++	_ = p.conn.Close()
++	if owned {
++		logger.Infof("room: client session %x ended (%s), %d active", p.token[:4], reason, n)
++	}
++}
++
++func (s *Server) closePeers() {
++	s.peersMu.Lock()
++	peers := make([]*roomPeer, 0, len(s.peers))
++	for _, p := range s.peers {
++		peers = append(peers, p)
++	}
++	s.peersMu.Unlock()
++	for _, p := range peers {
++		s.dropPeer(p, "shutdown")
++	}
++}
++
++// reapPeers drops sessions of clients that went away without a word (a
++// client that restarts picks a new token).
++func (s *Server) reapPeers(ctx context.Context) {
++	flowLog := os.Getenv("OLCRTC_FLOW_LOG") != ""
++	tick := 30 * time.Second
++	if flowLog {
++		tick = 5 * time.Second
++	}
++	t := time.NewTicker(tick)
++	defer t.Stop()
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case <-t.C:
++		}
++		now := time.Now()
++		s.peersMu.Lock()
++		var idle []*roomPeer
++		for _, p := range s.peers {
++			silent := now.Sub(time.Unix(0, p.lastRx.Load()))
++			if silent > peerHardIdle || (silent > peerIdle && p.sess.NumStreams() == 0) {
++				idle = append(idle, p)
++			} else if flowLog {
++				logger.Infof("room: %x streams=%d %s", p.token[:4], p.sess.NumStreams(), p.conn.Stats())
++			}
++		}
++		s.peersMu.Unlock()
++		for _, p := range idle {
++			s.dropPeer(p, "idle")
++		}
++	}
++}
++
++// sendTo sends to one participant when the link supports addressing and the
++// identity is known, otherwise to the whole room.
++func (s *Server) sendTo(dest string, msg []byte) error {
++	if as, ok := s.ln.(interface {
++		SendTo(dest string, data []byte) error
++	}); ok && dest != "" {
++		return as.SendTo(dest, msg) //nolint:wrapcheck // thin pass-through
++	}
++	return s.ln.Send(msg) //nolint:wrapcheck // thin pass-through
++}
++
++func (s *Server) sendLegacy(msg []byte) error {
++	d, _ := s.legacyDest.Load().(string)
++	return s.sendTo(d, msg)
++}
+diff --git a/internal/server/server.go b/internal/server/server.go
+index 2626dc4..ce12b66 100644
+--- a/internal/server/server.go
++++ b/internal/server/server.go
+@@ -11,6 +11,7 @@ import (
+ 	"net"
+ 	"strconv"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/openlibrecommunity/olcrtc/internal/crypto"
+@@ -48,6 +49,14 @@ type Server struct {
+ 	resolver       *net.Resolver
+ 	socksProxyAddr string
+ 	socksProxyPort int
++
++	// Room protocol (v2): one smux session per client token.
++	runCtx  context.Context
++	peersMu sync.Mutex
++	peers   map[muxconn.Token]*roomPeer
++	// Identity of the last participant that spoke the legacy protocol; the
++	// legacy session answers it only.
++	legacyDest atomic.Value
+ }
+ 
+ // ConnectRequest is a message from the client to establish a new connection.
+@@ -103,6 +112,8 @@ func Run(
+ 		socksProxyPort: socksProxyPort,
+ 	}
+ 	s.setupResolver()
++	s.runCtx = runCtx
++	s.peers = make(map[muxconn.Token]*roomPeer)
+ 
+ 	if err := s.bringUpLink(
+ 		runCtx, linkName, transportName, carrierName, roomURL, cancel,
+@@ -117,7 +128,9 @@ func Run(
+ 	go func() {
+ 		<-runCtx.Done()
+ 		s.closeSession()
++		s.closePeers()
+ 	}()
++	go s.reapPeers(runCtx)
+ 
+ 	s.serve(runCtx)
+ 
+@@ -190,7 +203,8 @@ func (s *Server) bringUpLink(
+ 		RoomURL:         roomURL,
+ 		ClientID:        s.clientID,
+ 		Name:            names.Generate(),
+-		OnData:          s.onData,
++		OnData:          func(data []byte) { s.onDataFrom("", data) },
++		OnDataFrom:      s.onDataFrom,
+ 		DNSServer:       s.dnsServer,
+ 		ProxyAddr:       s.socksProxyAddr,
+ 		ProxyPort:       s.socksProxyPort,
+@@ -239,7 +253,7 @@ func (s *Server) bringUpLink(
+ }
+ 
+ func (s *Server) installSession() {
+-	conn := muxconn.New(s.ln, s.cipher)
++	conn := muxconn.NewWithSend(s.ln, s.cipher, s.sendLegacy)
+ 	sess, err := smux.Server(conn, smuxConfig())
+ 	if err != nil {
+ 		logger.Warnf("smux server init failed: %v", err)
+@@ -347,6 +361,7 @@ func (s *Server) serve(ctx context.Context) {
+ 
+ func (s *Server) shutdown() {
+ 	s.closeSession()
++	s.closePeers()
+ 	if s.ln != nil {
+ 		_ = s.ln.Close()
+ 	}
+diff --git a/internal/transport/datachannel/transport.go b/internal/transport/datachannel/transport.go
+index b361b3b..f38d757 100644
+--- a/internal/transport/datachannel/transport.go
++++ b/internal/transport/datachannel/transport.go
+@@ -18,12 +18,13 @@ type streamTransport struct {
+ // New creates a datachannel transport backed by a carrier.
+ func New(ctx context.Context, cfg transport.Config) (transport.Transport, error) {
+ 	session, err := carrier.New(ctx, cfg.Carrier, carrier.Config{
+-		RoomURL:   cfg.RoomURL,
+-		Name:      cfg.Name,
+-		OnData:    cfg.OnData,
+-		DNSServer: cfg.DNSServer,
+-		ProxyAddr: cfg.ProxyAddr,
+-		ProxyPort: cfg.ProxyPort,
++		RoomURL:    cfg.RoomURL,
++		Name:       cfg.Name,
++		OnData:     cfg.OnData,
++		OnDataFrom: cfg.OnDataFrom,
++		DNSServer:  cfg.DNSServer,
++		ProxyAddr:  cfg.ProxyAddr,
++		ProxyPort:  cfg.ProxyPort,
+ 	})
+ 	if err != nil {
+ 		return nil, fmt.Errorf("create carrier transport: %w", err)
+@@ -100,3 +101,18 @@ func (p *streamTransport) Features() transport.Features {
+ 		MaxPayloadSize:  defaultMaxPayloadSize,
+ 	}
+ }
++
++// SendTo sends to one participant when the carrier supports addressing,
++// otherwise it broadcasts.
++func (p *streamTransport) SendTo(dest string, data []byte) error {
++	as, ok := p.stream.(interface {
++		SendTo(dest string, data []byte) error
++	})
++	if !ok {
++		return p.Send(data)
++	}
++	if err := as.SendTo(dest, data); err != nil {
++		return fmt.Errorf("stream send to: %w", err)
++	}
++	return nil
++}
+diff --git a/internal/transport/transport.go b/internal/transport/transport.go
+index 3061526..f5460d2 100644
+--- a/internal/transport/transport.go
++++ b/internal/transport/transport.go
+@@ -39,6 +39,7 @@ type Config struct {
+ 	ClientID        string
+ 	Name            string
+ 	OnData          func([]byte)
++	OnDataFrom      func(from string, data []byte) // receive with sender identity (addressing-aware carriers)
+ 	DNSServer       string
+ 	ProxyAddr       string
+ 	ProxyPort       int

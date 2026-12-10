@@ -1,0 +1,13 @@
+[Unit]
+Description=Rotate the olcrtc Jazz room every 1-2 hours (random)
+
+[Timer]
+# First rotation 1-2 h after the timer starts, then 1-2 h after each run. Early or repeated
+# firings (a reload, a reboot) are harmless: olcrtc-rotate skips runs under MIN_INTERVAL apart.
+OnActiveSec=1h
+OnUnitActiveSec=1h
+RandomizedDelaySec=1h
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

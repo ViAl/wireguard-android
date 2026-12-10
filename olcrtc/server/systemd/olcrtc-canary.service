@@ -1,0 +1,23 @@
+[Unit]
+Description=olcrtc canary client in the active Jazz room (used by olcrtc-watchdog)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=/etc/olcrtc/olcrtc.env
+EnvironmentFile=/var/lib/olcrtc-rot/active.env
+ExecStart=/usr/local/bin/olcrtc -mode cnc -link direct -carrier jazz -transport datachannel \
+  -id ${JAZZ_ROOM} -client-id ${CLIENT_ID} -key ${KEY} -dns ${DNS} \
+  -socks-host 127.0.0.1 -socks-port ${CANARY_PORT} -data /var/lib/olcrtc
+Restart=always
+RestartSec=10
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=300M
+
+[Install]
+WantedBy=multi-user.target
