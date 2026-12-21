@@ -51,9 +51,9 @@ tasks.register("verifyOlcrtcBinaries") {
     description = "Verify SHA256 checksums of committed binary blobs"
     doLast {
         val expected = mapOf(
-            "src/main/jniLibs/arm64-v8a/libgojni.so" to "1f1e2706f514ecee8736ef79c107315ef125e7be7898dbcf8412cf81884cd8e9",
+            "src/main/jniLibs/arm64-v8a/libgojni.so" to "4497000c02d4238ec79b547e7c0c2cc6ebe0b6a1a7ab0429a9322d73071c54ad",
             "src/main/jniLibs/arm64-v8a/libhev-socks5-tunnel.so" to "c2b14023abe53863a04a82cf836d147ff8eeaf2563ca507a025d3f3e1a991772",
-            "src/main/jniLibs/x86_64/libgojni.so" to "33ac1571d97c56655be7c5a2b466bc4cebaeb6f55053b3f2ec43d830514adb23",
+            "src/main/jniLibs/x86_64/libgojni.so" to "421485315691b7b0583d4bc861c64730e5539f6ecb77fd190e1c4d628d333f99",
             "src/main/jniLibs/x86_64/libhev-socks5-tunnel.so" to "ea11700dc262b0a81e45f874cb7a2416d41d33bb5fb49c8d636208261d1867a0",
             "src/main/libs/olcrtc-classes.jar" to "325872057d10e47f062c98702b99d742e14796fe5db8f823a3d42c082841410e"
         )

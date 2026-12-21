@@ -83,7 +83,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ViAl/olcrtc
-          ref: 34f066e7913ac682f43591d499c5c05047211768
+          ref: 9d9f11b164ab96ff5c6772c5fb204844d1f254d6
           path: olcrtc-src
           submodules: recursive
 
