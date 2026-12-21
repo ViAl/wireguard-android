@@ -94,13 +94,20 @@ class OlcRtcConfigTest {
     // Compatibility matrix tests
 
     @Test
-    fun `telemost only supports vp8channel and videochannel`() {
+    fun `telemost supports enginechannel and the video transports`() {
         // Valid combos
+        assertNull(OlcRtcConfig.validate(validConfig.copy(carrier = "telemost", transport = "enginechannel")))
         assertNull(OlcRtcConfig.validate(validConfig.copy(carrier = "telemost", transport = "vp8channel")))
         assertNull(OlcRtcConfig.validate(validConfig.copy(carrier = "telemost", transport = "videochannel")))
         // Invalid combos
         assertNotNull(OlcRtcConfig.validate(validConfig.copy(carrier = "telemost", transport = "datachannel")))
         assertNotNull(OlcRtcConfig.validate(validConfig.copy(carrier = "telemost", transport = "seichannel")))
+    }
+
+    @Test
+    fun `enginechannel is telemost only`() {
+        assertNotNull(OlcRtcConfig.validate(validConfig.copy(carrier = "jazz", transport = "enginechannel")))
+        assertNotNull(OlcRtcConfig.validate(validConfig.copy(carrier = "wbstream", transport = "enginechannel")))
     }
 
     @Test

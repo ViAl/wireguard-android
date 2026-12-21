@@ -22,6 +22,28 @@ class OlcRtcUriParserTest {
     }
 
     @Test
+    fun `parse a telemost enginechannel URI with a subscription`() {
+        val uri = "olcrtc://telemost?enginechannel<sub=https%3A%2F%2Fexample.com%2Frooms>@54990892654172#${validHexKey}%phone"
+        val parsed = OlcRtcUriParser.parse(uri)!!
+        assertEquals("telemost", parsed.carrier)
+        assertEquals("enginechannel", parsed.transport)
+        assertEquals("54990892654172", parsed.roomId)
+
+        val config = OlcRtcConfig(
+            name = "tm",
+            carrier = parsed.carrier,
+            roomId = parsed.roomId,
+            clientId = parsed.clientId,
+            keyHex = parsed.keyHex,
+            transport = parsed.transport,
+        )
+        val applied = OlcRtcUriParser.applyPayload(config, parsed)
+        assertEquals("https://example.com/rooms", applied.subscriptionUrl)
+        assertNull(OlcRtcConfig.validate(applied))
+        assertTrue(OlcRtcUriParser.toUri(applied).startsWith("olcrtc://telemost?enginechannel@54990892654172#"))
+    }
+
+    @Test
     fun `parse valid URI without mimo`() {
         val uri = "olcrtc://wbstream?datachannel@room456#${validHexKey}%client1"
         val result = OlcRtcUriParser.parse(uri)

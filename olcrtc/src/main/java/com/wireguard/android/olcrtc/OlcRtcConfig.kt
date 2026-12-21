@@ -49,9 +49,15 @@ data class OlcRtcConfig(
         const val MAX_NAME_LENGTH = 15
         val NAME_PATTERN = Regex("[a-zA-Z0-9_=+.-]{1,15}")
 
-        /** Upstream compatibility matrix: carrier → supported transports */
+        /**
+         * Carrier → supported transports. On Telemost only `enginechannel` lasts: its SFU stops
+         * forwarding pion's video after about 51 seconds, while enginechannel sends from the
+         * system WebView's libwebrtc (see [OlcRtcBrowserHost]). The pion transports stay
+         * accepted for existing configs. enginechannel needs a carrier that hands signalling
+         * to the page, which only Telemost does.
+         */
         private val COMPATIBILITY_MATRIX = mapOf(
-            "telemost" to setOf("vp8channel", "videochannel"),
+            "telemost" to setOf("enginechannel", "vp8channel", "videochannel"),
             "jazz" to setOf("datachannel", "vp8channel", "seichannel", "videochannel"),
             "wbstream" to setOf("datachannel", "vp8channel", "seichannel", "videochannel")
         )

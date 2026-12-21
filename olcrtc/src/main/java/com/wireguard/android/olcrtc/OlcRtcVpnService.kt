@@ -110,6 +110,9 @@ class OlcRtcVpnService : VpnService() {
     @Volatile private var networkInitialized = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** Shows the media page of the `enginechannel` transport (Telemost) in a WebView. */
+    private val browserHost by lazy { OlcRtcBrowserHost(this) }
     private val networkSwitchRunnable = Runnable { evaluatePrimaryNetwork(initial = !networkInitialized) }
 
     // ── IPC ──
@@ -228,6 +231,7 @@ class OlcRtcVpnService : VpnService() {
         mainHandler.removeCallbacks(killProcessRunnable)
         ensureNativeBridgeLoaded()
         ensureGoJniLoaded()
+        OlcRtcBrowserHost.prepareProcess("olcrtc")
         Log.d(TAG, "VpnService created in pid=${android.os.Process.myPid()}")
     }
 
@@ -411,6 +415,7 @@ class OlcRtcVpnService : VpnService() {
                 Log.d(TAG, "Go: ${msg ?: ""}")
             }
         })
+        Mobile.setBrowserHost(browserHost)
         Mobile.setProviders()
     }
 
@@ -469,6 +474,8 @@ class OlcRtcVpnService : VpnService() {
         } catch (e: Throwable) {
             Log.w(TAG, "Mobile.stop() failed", e)
         } finally {
+            // Go closes its pages as it stops; this catches one a failed stop left behind.
+            browserHost.closeAll()
             goClientStarted = false
             goClientStarting = false
         }

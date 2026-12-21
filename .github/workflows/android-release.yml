@@ -76,24 +76,16 @@ jobs:
           go-version: '1.27.4'
           cache-dependency-path: olcrtc-src/go.sum
 
+      # Upstream wiped its master in December 2026; ViAl/olcrtc carries the code, with what used
+      # to be olcrtc/patches (smux frame size, room protocol v2) and the WebView media engine.
       - name: Checkout olcrtc source
         if: ${{ github.event_name != 'pull_request' || vars.FORCE_GOMOBILE == 'true' }}
         uses: actions/checkout@v4
         with:
-          repository: openlibrecommunity/olcrtc
-          ref: 028e94d4ce4e3772f826937c61e5465c4ced5755
+          repository: ViAl/olcrtc
+          ref: 9abb457d4869b5ac64c44d474918f15c852c0428
           path: olcrtc-src
           submodules: recursive
-
-      - name: Apply olcrtc patches
-        if: ${{ github.event_name != 'pull_request' || vars.FORCE_GOMOBILE == 'true' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          for p in olcrtc/patches/*.patch; do
-            echo "Applying $p"
-            git -C olcrtc-src apply --verbose "${{ github.workspace }}/$p"
-          done
 
       - name: Install gomobile
         if: ${{ github.event_name != 'pull_request' || vars.FORCE_GOMOBILE == 'true' }}

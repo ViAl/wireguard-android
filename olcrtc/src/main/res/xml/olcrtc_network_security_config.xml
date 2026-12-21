@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    The enginechannel transport (Telemost) shows olcRTC's media page in a WebView. olcRTC
+    serves that page, and its control WebSocket, on 127.0.0.1 over plain HTTP: allow
+    cleartext to the loopback only. Everything else keeps the platform default.
+-->
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>
