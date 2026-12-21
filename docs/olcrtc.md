@@ -11,8 +11,8 @@ in December 2026. This repository adds the Android app side and the server tooli
 **What works:**
 - SberJazz (`carrier jazz`) with `transport datachannel`: about 2–4 Mbit/s each way, several
   devices per room.
-- Yandex Telemost (`carrier telemost`) with `transport enginechannel`: about 0.3 Mbit/s and
-  about 3.5 s per HTTPS request. See [Telemost through the WebView](#telemost-through-the-webview).
+- Yandex Telemost (`carrier telemost`) with `transport enginechannel`: about 0.4–0.8 Mbit/s and
+  1.5–3 s per HTTPS request. See [Telemost through the WebView](#telemost-through-the-webview).
 
 **What does not:** Telemost with the pion transports (`vp8channel`, `videochannel`). Its media
 server stops forwarding a pion publisher's video 20–55 s after it starts; see
@@ -226,12 +226,24 @@ both only offer the latter.
 
 Measured on the API 35 emulator against an exit node on a desktop, in a live Telemost room:
 - The tunnel stayed up for over 12 minutes, well past the ~51 s cut that pion gets.
-- `generate_204` over HTTPS took 3.2–4.9 s; 1 MB downloads ran at 260–310 kbit/s.
+- `generate_204` over HTTPS took 2.3–3.3 s; 1 MB downloads ran at 380–500 kbit/s (first
+  build: 3.2–4.9 s and 260–310 kbit/s).
 - With the screen off the results were the same.
 - On disconnect the page and the `:olcrtc` process went away.
 
-The page's statistics showed no drops and no queue, so the limit is the per-frame trailer
-budget and what the SFU grants a guest, not loss.
+Between two desktops in one room the same build gets 0.5–0.85 Mbit/s and 1.4–1.9 s per request.
+What sets these numbers, from olcrtc's own measurements:
+- Each tunnel packet rides one frame. Copies on later frames (six, at first) only cost capacity,
+  because Telemost forwards the single published layer whole.
+- WebRTC's rate control never sees the appended data. The page limits it per frame by the
+  pacer delay and keeps a 1 Mbit/s floor under the codec bitrate, so the bandwidth estimate does
+  not sink while the tunnel is idle.
+- Telemost's SFU forwards about 1–1.5 Mbit/s per stream before its queue grows, and the tunnel's
+  round trip is 0.4–0.6 s. Room protocol v2's flow window keeps the tunnel under that queue.
+- A new connection no longer waits a round trip for the exit node's ack: the client answers the
+  app at once and sends the first bytes behind the connect request.
+- On the emulator the WebView renderer kept a full core busy (software video). That may explain
+  part of the gap to the desktop; a real phone has not been measured yet.
 
 ## olcrtc source and native libraries
 
