@@ -3,23 +3,28 @@
 OlcRTC tunnels the phone's traffic through a video-conferencing service: the phone and an
 exit node (a VPS) join the same conference room and exchange encrypted data over it. On
 networks that only let known services through (mobile "whitelists"), the traffic looks like an
-ordinary call. The tunnel itself is [olcrtc](https://github.com/openlibrecommunity/olcrtc)
-(Go, pinned at `028e94d` plus the patches in `olcrtc/patches/`); this repository adds the
-Android app side, the server tooling and the patches.
+ordinary call. The tunnel itself is olcrtc (Go), built from
+[ViAl/olcrtc](https://github.com/ViAl/olcrtc) at a pinned commit: a fork of
+[openlibrecommunity/olcrtc](https://github.com/openlibrecommunity/olcrtc), whose master was wiped
+in December 2026. This repository adds the Android app side and the server tooling.
 
-**What works:** SberJazz (`carrier jazz`) with `transport datachannel`, about 2–4 Mbit/s each
-way, several devices per room.
-**What does not:** Yandex Telemost (`carrier telemost`, `vp8channel`). Telemost's media server
-stops forwarding the olcrtc publisher's video 20–55 s after it starts, for every viewer at once,
-while Chrome's video in the same room is never cut. It singles out the pion/olcrtc WebRTC stack;
-see [Known issues](#known-issues).
+**What works:**
+- SberJazz (`carrier jazz`) with `transport datachannel`: about 2–4 Mbit/s each way, several
+  devices per room.
+- Yandex Telemost (`carrier telemost`) with `transport enginechannel`: about 0.3 Mbit/s and
+  about 3.5 s per HTTPS request. See [Telemost through the WebView](#telemost-through-the-webview).
+
+**What does not:** Telemost with the pion transports (`vp8channel`, `videochannel`). Its media
+server stops forwarding a pion publisher's video 20–55 s after it starts; see
+[Known issues](#known-issues).
 
 - [Using the app](#using-the-app)
 - [How the app is built](#how-the-app-is-built)
 - [Room rotation, subscription and beacon](#room-rotation-subscription-and-beacon)
 - [Exit node (server)](#exit-node-server)
 - [Room protocol v2: several devices and flow control](#room-protocol-v2-several-devices-and-flow-control)
-- [olcrtc patches and native libraries](#olcrtc-patches-and-native-libraries)
+- [Telemost through the WebView](#telemost-through-the-webview)
+- [olcrtc source and native libraries](#olcrtc-source-and-native-libraries)
 - [Testing](#testing)
 - [Known issues](#known-issues)
 
@@ -31,9 +36,10 @@ The **OlcRTC** tab lists tunnels. Add one by pasting a link:
 olcrtc://<carrier>?<transport>[<payload>]@<room>#<key>%<client-id>[$<comment>]
 ```
 
-- `carrier`/`transport`: `jazz?datachannel` (recommended). The parser also accepts the other
-  upstream combinations (`telemost?vp8channel`, `jazz?vp8channel|seichannel|videochannel`).
-- `room`: the Jazz room as `id:password`.
+- `carrier`/`transport`: `jazz?datachannel` (recommended) or `telemost?enginechannel`. The
+  parser also accepts the other upstream combinations (`telemost?vp8channel|videochannel`,
+  `jazz?vp8channel|seichannel|videochannel`).
+- `room`: the Jazz room as `id:password`, or the Telemost conference id.
 - `key`: the 64-hex-digit shared key of the exit node.
 - `client-id`: the olcrtc client ID the exit node expects.
 - `payload` (optional, `key=value&...`): `vp8-fps`, `vp8-batch` for the VP8 transports, and
@@ -101,14 +107,18 @@ republished since, and it caches the last good subscription for the next cold st
 
 ### 1. Build the olcrtc binary
 
-The exit node must run the same olcrtc version as the app (`028e94d` + `olcrtc/patches/*.patch`):
+The exit node must run the same olcrtc commit as the app (the `ref` of the "Checkout olcrtc
+source" step in `.github/workflows/android-release.yml`):
 
 ```sh
-git clone https://github.com/openlibrecommunity/olcrtc && cd olcrtc
-git checkout 028e94d4ce4e3772f826937c61e5465c4ced5755
-for p in /path/to/wireguard-android/olcrtc/patches/*.patch; do git apply "$p"; done
+git clone https://github.com/ViAl/olcrtc && cd olcrtc
+git checkout <ref from the workflow>
 go build -trimpath -o /usr/local/bin/olcrtc ./cmd/olcrtc
 ```
+
+A Telemost exit node (`-transport enginechannel`) also needs Chrome or Chromium. olcrtc runs it
+headless and adds `--no-sandbox` when it runs as root; `OLCRTC_BROWSER` points it at a specific
+binary.
 
 ### 2. Configure and install
 
@@ -159,7 +169,8 @@ Update the exit node **before** shipping an APK with a newer protocol (see below
 
 ## Room protocol v2: several devices and flow control
 
-Patch `0002` changes the wire format. Upstream `028e94d` runs one smux session over the whole
+Room protocol v2 (formerly `olcrtc/patches/0002`) changes the wire format. Upstream `028e94d`
+runs one smux session over the whole
 room: a second device's streams collide with the first one's and every reply reaches everyone,
 so only one device can use a room. It also sends as fast as smux writes; the media server then
 queues megabytes, a 1 KB request made during a download waits 6–20 s, and uploads crawl
@@ -196,17 +207,45 @@ cannot talk to a legacy exit node, so update exit nodes first.
 `OLCRTC_FLOW_LOG=1` logs every client session's window, in-flight bytes and min RTT every 5 s
 (server); `OLCRTC_FLOW=off` disables the window, for comparison runs only.
 
-## olcrtc patches and native libraries
+## Telemost through the WebView
 
-| Patch | Why |
-|---|---|
-| `0001-smux-frame-fits-jazz-message.patch` | Jazz silently drops datachannel messages over 12288 bytes; smux frames of 32 KiB made every download hang. Frames are now 12000 bytes. |
-| `0002-room-protocol-flow-control.patch` | Room protocol v2 (above). |
+Telemost's SFU forwards only a stream that comes from a real libwebrtc, so the pion transports
+are cut there. With `enginechannel`, signalling stays in Go, but the media runs in a page that
+olcrtc serves on 127.0.0.1. The page holds the RTCPeerConnection, a canvas video track and a
+WebRTC Encoded Transform that appends tunnel packets to each encoded frame.
+- On the exit node, olcrtc launches headless Chrome.
+- In the app, `OlcRtcBrowserHost` shows the page in a system WebView. olcrtc calls it through
+  `mobile.SetBrowserHost`.
 
-The CI workflow (`.github/workflows/android-release.yml`) checks out olcrtc `028e94d`, applies
-`olcrtc/patches/*.patch` in order, builds the AAR with gomobile, runs the OlcRTC unit tests and
-builds the APK. Pull-request builds skip gomobile (unless the repository variable
-`FORCE_GOMOBILE` is `true`) and use the committed libraries, so after changing a patch:
+The WebView is never attached to a window. It runs in the `:olcrtc` process, which has its own
+WebView data directory. The VPN always excludes the app, so the WebView's own traffic does not
+loop through the tunnel. `res/xml/olcrtc_network_security_config.xml` allows cleartext only to
+127.0.0.1 and localhost. The page works on either Encoded Transform API: `RTCRtpScriptTransform`,
+or the older `createEncodedStreams()`. WebView 113 (API 34 image) and WebView 124 (API 35 image)
+both only offer the latter.
+
+Measured on the API 35 emulator against an exit node on a desktop, in a live Telemost room:
+- The tunnel stayed up for over 12 minutes, well past the ~51 s cut that pion gets.
+- `generate_204` over HTTPS took 3.2–4.9 s; 1 MB downloads ran at 260–310 kbit/s.
+- With the screen off the results were the same.
+- On disconnect the page and the `:olcrtc` process went away.
+
+The page's statistics showed no drops and no queue, so the limit is the per-frame trailer
+budget and what the SFU grants a guest, not loss.
+
+## olcrtc source and native libraries
+
+Since upstream wiped its master, the CI workflow (`.github/workflows/android-release.yml`)
+builds olcrtc from `ViAl/olcrtc` at a pinned commit. That fork contains what used to be
+`olcrtc/patches`:
+- the smux frame size fix: Jazz silently drops datachannel messages over 12288 bytes, so frames
+  are now 12000 bytes;
+- room protocol v2;
+- the WebView media engine.
+
+The workflow builds the AAR with gomobile, runs the OlcRTC unit tests and builds the APK.
+Pull-request builds skip gomobile, unless the repository variable `FORCE_GOMOBILE` is `true`,
+and use the committed libraries. So after moving the pin:
 
 1. Run the workflow on the branch (`workflow_dispatch`) and download the `olcrtc-aar` artifact.
 2. Copy `jni/arm64-v8a/libgojni.so` and `jni/x86_64/libgojni.so` into
@@ -215,15 +254,13 @@ builds the APK. Pull-request builds skip gomobile (unless the repository variabl
 3. Update the SHA-256 sums in `olcrtc/build.gradle.kts` and `olcrtc/THIRD_PARTY_NOTICES.md`;
    `./gradlew :olcrtc:verifyOlcrtcBinaries` must pass.
 
-Patches must apply with `git apply` to a clean `028e94d` and keep LF line endings
-(`olcrtc/patches/.gitattributes`). When adding one, check that applying all of them reproduces
-your tested tree.
+Change olcrtc itself in `ViAl/olcrtc` (pull request there), then move the pin here.
 
 ## Testing
 
 - Unit tests: `./gradlew :olcrtc:testDebugUnitTest` (parser, config store, subscription, beacon,
-  room selection, rotation, state machine). Go side: `go test ./internal/...` in the patched
-  olcrtc tree (`internal/muxconn/room_test.go` covers the v2 protocol, including loss and
+  room selection, rotation, state machine). Go side: `go test ./...` in
+  `ViAl/olcrtc` (`internal/muxconn/room_test.go` covers the v2 protocol, including loss and
   receiver restarts).
 - End to end: an Android emulator (API 34, x86_64) with the APK installed and the config pushed
   through `adb root`, egress checked from the `shell` user to see per-app routing. Use a
@@ -233,13 +270,15 @@ your tested tree.
 
 ## Known issues
 
-- **Telemost does not work.** Telemost's controller marks the olcrtc publisher's video
+- **Telemost with pion transports (`vp8channel`, `videochannel`) is cut**; use
+  `enginechannel` (above). Telemost's controller marks the pion publisher's video
   "unspecified" 20–55 s after start and the SFU stops forwarding it to everyone (the SFU still
   receives it). Ruled out: frame content and size, real VP8 with keyframes, REMB/NACK/TWCC
   settings, WebSocket acks/telemetry, audio, the room. Chrome's own video in the same room is
   never cut, so Telemost singles out the pion stack (fingerprint or a check libwebrtc passes).
   Upstream issue: openlibrecommunity/olcrtc#95.
-- Upstream olcrtc has since removed SaluteJazz; this project stays on `028e94d` + patches.
+- Upstream olcrtc removed SaluteJazz and later wiped its master; `ViAl/olcrtc` carries on from
+  `028e94d`.
 - After an exit-node restart, streams that were open on a device hang until the apps using them
   give up; new connections work at once.
 - Throughput is bounded by the conference service: expect 2–4 Mbit/s and ~0.6 s minimum
