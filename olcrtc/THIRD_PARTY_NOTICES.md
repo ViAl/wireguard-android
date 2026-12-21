@@ -7,19 +7,19 @@ The source code for these artifacts is available under their respective licenses
 
 ### olcrtc-classes.jar (Go gomobile bindings)
 
-- **Upstream:** OlcRTC Go client
-- **Source:** https://github.com/openlibrecommunity/olcrtc
-- **Commit SHA:** `028e94d4ce4e3772f826937c61e5465c4ced5755`
-- **SHA256:** `14e60dae88aa68de37275e1f4d432fe972f6ed2c69d89289ccceb3cf55360597`
-- **Built by:** CI (`olcrtc-aar` artifact of `.github/workflows/android-release.yml`, Go 1.27.4, gomobile v0.0.0-20261202152028-1141fba19917)
+- **Upstream:** OlcRTC Go client (fork of https://github.com/openlibrecommunity/olcrtc, whose master was wiped in December 2026)
+- **Source:** https://github.com/ViAl/olcrtc
+- **Commit SHA:** `9abb457d4869b5ac64c44d474918f15c852c0428`
+- **SHA256:** `325872057d10e47f062c98702b99d742e14796fe5db8f823a3d42c082841410e`
+- **Built by:** `gomobile bind -target=android/arm64,android/amd64 -androidapi 21 -ldflags "-s -w -checklinkname=0" ./mobile` (Go 1.27.2, gomobile v0.0.0-20261202152028-1141fba19917, NDK 27.2.12479018)
 - **License:** WTFPL v2 (see upstream LICENSE)
 
 ### libgojni.so (Go runtime JNI bridge)
 
 - **Built by:** gomobile bind
-- **Commit SHA:** `028e94d4ce4e3772f826937c61e5465c4ced5755` (same as olcrtc-classes.jar) + `olcrtc/patches/*.patch` (CI run 48271399024)
-- **SHA256 (arm64-v8a, ELF e_machine 0xB7):** `91d1149e331167e61e5449df5ba8a533586d7aa20cb96a461d3e588058b0e3d8`
-- **SHA256 (x86_64, ELF e_machine 0x3E):** `ef05dbb424bc0557d2f889f4e1c54052e71ff6ec6eb1b3f75acc34baef4895f5`
+- **Commit SHA:** `9abb457d4869b5ac64c44d474918f15c852c0428` (same as olcrtc-classes.jar, same build)
+- **SHA256 (arm64-v8a, ELF e_machine 0xB7):** `6824dc45b4633f16fd515ef0194e99ca7955f71bd5ef62b136d230079c370c63`
+- **SHA256 (x86_64, ELF e_machine 0x3E):** `4d9df06d5bbaa26bae6ed35b7ce14e8fe2b1ec92d5bba1547eebd2ee6751774f`
 - **License:** Go's BSD-style license (https://golang.org/LICENSE)
 
 ### libhev-socks5-tunnel.so (tun2socks)
