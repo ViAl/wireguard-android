@@ -16,7 +16,9 @@ in December 2026. This repository adds the Android app side and the server tooli
 
 **What does not:** Telemost with the pion transports (`vp8channel`, `videochannel`). Its media
 server stops forwarding a pion publisher's video 20–55 s after it starts; see
-[Known issues](#known-issues).
+[Known issues](#known-issues). The app no longer accepts them for Telemost: importing such a
+link fails with a hint, and a saved Telemost config is moved to `enginechannel` when it loads
+(the exit node must run `-transport enginechannel` as well).
 
 - [Using the app](#using-the-app)
 - [How the app is built](#how-the-app-is-built)
@@ -36,9 +38,9 @@ The **OlcRTC** tab lists tunnels. Add one by pasting a link:
 olcrtc://<carrier>?<transport>[<payload>]@<room>#<key>%<client-id>[$<comment>]
 ```
 
-- `carrier`/`transport`: `jazz?datachannel` (recommended) or `telemost?enginechannel`. The
-  parser also accepts the other upstream combinations (`telemost?vp8channel|videochannel`,
-  `jazz?vp8channel|seichannel|videochannel`).
+- `carrier`/`transport`: `jazz?datachannel` (recommended) or `telemost?enginechannel`. Jazz and
+  WB Stream also accept `vp8channel`, `seichannel` and `videochannel`; Telemost takes
+  `enginechannel` only.
 - `room`: the Jazz room as `id:password`, or the Telemost conference id.
 - `key`: the 64-hex-digit shared key of the exit node.
 - `client-id`: the olcrtc client ID the exit node expects.
@@ -282,8 +284,8 @@ Change olcrtc itself in `ViAl/olcrtc` (pull request there), then move the pin he
 
 ## Known issues
 
-- **Telemost with pion transports (`vp8channel`, `videochannel`) is cut**; use
-  `enginechannel` (above). Telemost's controller marks the pion publisher's video
+- **Telemost with pion transports (`vp8channel`, `videochannel`) is cut**, which is why the app
+  takes `enginechannel` only for Telemost (above). Telemost's controller marks the pion publisher's video
   "unspecified" 20–55 s after start and the SFU stops forwarding it to everyone (the SFU still
   receives it). Ruled out: frame content and size, real VP8 with keyframes, REMB/NACK/TWCC
   settings, WebSocket acks/telemetry, audio, the room. Chrome's own video in the same room is

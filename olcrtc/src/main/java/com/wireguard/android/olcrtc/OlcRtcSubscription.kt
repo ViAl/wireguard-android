@@ -8,7 +8,7 @@ package com.wireguard.android.olcrtc
  * #update: 1778011200
  * #refresh: 10m
  *
- * olcrtc://telemost?vp8channel<vp8-fps=60&vp8-batch=64>@<room>#<key>%<client>$<comment>
+ * olcrtc://telemost?enginechannel@<room>#<key>%<client>$<comment>
  * ##name: RU-1
  * ```
  *

@@ -70,7 +70,7 @@ class OlcRtcConfigStore(private val appContext: Context) {
         val result = mutableListOf<OlcRtcConfig>()
         for (i in 0 until arr.length()) {
             val obj = arr.getJSONObject(i)
-            result.add(OlcRtcConfig(
+            val stored = OlcRtcConfig(
                 name = obj.getString("name"),
                 carrier = obj.getString("carrier"),
                 roomId = obj.getString("roomId"),
@@ -91,7 +91,12 @@ class OlcRtcConfigStore(private val appContext: Context) {
                 routeAllIpv4 = obj.optBoolean("routeAllIpv4", true),
                 routeAllIpv6 = obj.optBoolean("routeAllIpv6", false),
                 subscriptionUrl = optStringOrNull(obj, "subscriptionUrl"),
-            ))
+            )
+            val config = OlcRtcConfig.migrate(stored)
+            if (config !== stored) {
+                android.util.Log.i("OlcRtcConfigStore", "${config.name}: Telemost ${stored.transport} -> ${config.transport}")
+            }
+            result.add(config)
         }
         return result
     }

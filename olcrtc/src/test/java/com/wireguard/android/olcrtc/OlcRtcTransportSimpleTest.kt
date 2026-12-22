@@ -17,7 +17,7 @@ class OlcRtcTransportSimpleTest {
             roomId = "room",
             clientId = "client",
             keyHex = "a".repeat(64),
-            transport = "vp8channel" // telemost does not support datachannel
+            transport = "enginechannel" // the only transport Telemost carries
         )
         assertNull(OlcRtcConfig.validate(valid))
 
