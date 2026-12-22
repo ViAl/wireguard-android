@@ -49,9 +49,14 @@ data class OlcRtcConfig(
         const val MAX_NAME_LENGTH = 15
         val NAME_PATTERN = Regex("[a-zA-Z0-9_=+.-]{1,15}")
 
-        /** Upstream compatibility matrix: carrier → supported transports */
+        /**
+         * Carrier → supported transports. Telemost takes `enginechannel` alone: its SFU stops
+         * forwarding pion's video after about 51 seconds, while enginechannel sends from the
+         * system WebView's libwebrtc (see [OlcRtcBrowserHost]). enginechannel needs a carrier
+         * that hands signalling to the page, which only Telemost does.
+         */
         private val COMPATIBILITY_MATRIX = mapOf(
-            "telemost" to setOf("vp8channel", "videochannel"),
+            "telemost" to setOf("enginechannel"),
             "jazz" to setOf("datachannel", "vp8channel", "seichannel", "videochannel"),
             "wbstream" to setOf("datachannel", "vp8channel", "seichannel", "videochannel")
         )
@@ -60,6 +65,21 @@ data class OlcRtcConfig(
         val VALID_CARRIERS = COMPATIBILITY_MATRIX.keys
         /** All allowed transports across all carriers */
         val VALID_TRANSPORTS = COMPATIBILITY_MATRIX.values.flatten().toSet()
+
+        /** The pion transports Telemost used to be configured with; see [migrate]. */
+        private val TELEMOST_PION_TRANSPORTS = setOf("vp8channel", "videochannel")
+
+        /**
+         * Moves a Telemost config saved with a pion transport to `enginechannel`, the only one
+         * Telemost carries past its first minute. The exit node has to run enginechannel too.
+         * Returns [config] itself when there is nothing to move.
+         */
+        fun migrate(config: OlcRtcConfig): OlcRtcConfig =
+            if (config.carrier == "telemost" && config.transport in TELEMOST_PION_TRANSPORTS) {
+                config.copy(transport = "enginechannel")
+            } else {
+                config
+            }
 
         /**
          * Validates the config and returns an error message or null if valid.
@@ -72,6 +92,10 @@ data class OlcRtcConfig(
             if (config.carrier !in VALID_CARRIERS) return "Unsupported carrier: ${config.carrier}. Supported: ${VALID_CARRIERS.joinToString()}"
             if (config.transport !in VALID_TRANSPORTS) return "Unsupported transport: ${config.transport}. Supported: ${VALID_TRANSPORTS.joinToString()}"
             // Compatibility matrix check
+            if (config.carrier == "telemost" && config.transport in TELEMOST_PION_TRANSPORTS) {
+                return "Telemost cuts '${config.transport}' after about a minute; use enginechannel " +
+                    "(the exit node too: -transport enginechannel)"
+            }
             val allowedTransports = COMPATIBILITY_MATRIX[config.carrier]
             if (allowedTransports != null && config.transport !in allowedTransports) {
                 return "Transport '${config.transport}' is not compatible with carrier '${config.carrier}'. Supported: ${allowedTransports.joinToString()}"

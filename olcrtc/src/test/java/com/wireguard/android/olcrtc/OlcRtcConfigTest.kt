@@ -11,7 +11,7 @@ class OlcRtcConfigTest {
         roomId = "96222553289507",
         clientId = "peps-test",
         keyHex = "e6d84186c09e576a7a07c97b84603ce5778be8809695a9f4eddfa96e381c9603",
-        transport = "vp8channel"
+        transport = "enginechannel"
     )
 
     @Test
@@ -94,13 +94,45 @@ class OlcRtcConfigTest {
     // Compatibility matrix tests
 
     @Test
-    fun `telemost only supports vp8channel and videochannel`() {
-        // Valid combos
-        assertNull(OlcRtcConfig.validate(validConfig.copy(carrier = "telemost", transport = "vp8channel")))
-        assertNull(OlcRtcConfig.validate(validConfig.copy(carrier = "telemost", transport = "videochannel")))
-        // Invalid combos
+    fun `telemost supports only enginechannel`() {
+        assertNull(OlcRtcConfig.validate(validConfig.copy(carrier = "telemost", transport = "enginechannel")))
+        assertNotNull(OlcRtcConfig.validate(validConfig.copy(carrier = "telemost", transport = "vp8channel")))
+        assertNotNull(OlcRtcConfig.validate(validConfig.copy(carrier = "telemost", transport = "videochannel")))
         assertNotNull(OlcRtcConfig.validate(validConfig.copy(carrier = "telemost", transport = "datachannel")))
         assertNotNull(OlcRtcConfig.validate(validConfig.copy(carrier = "telemost", transport = "seichannel")))
+    }
+
+    @Test
+    fun `telemost pion error names enginechannel`() {
+        val error = OlcRtcConfig.validate(validConfig.copy(carrier = "telemost", transport = "vp8channel"))
+        assertNotNull(error)
+        assertTrue(error!!.contains("vp8channel"))
+        assertTrue(error.contains("enginechannel"))
+    }
+
+    @Test
+    fun `migrate moves telemost pion configs to enginechannel`() {
+        val old = validConfig.copy(carrier = "telemost", transport = "vp8channel", vp8Fps = 30)
+        val moved = OlcRtcConfig.migrate(old)
+        assertEquals("enginechannel", moved.transport)
+        assertEquals(old.copy(transport = "enginechannel"), moved)
+        assertEquals("enginechannel", OlcRtcConfig.migrate(old.copy(transport = "videochannel")).transport)
+    }
+
+    @Test
+    fun `migrate leaves other configs alone`() {
+        val engine = validConfig.copy(carrier = "telemost", transport = "enginechannel")
+        assertSame(engine, OlcRtcConfig.migrate(engine))
+        val jazz = validConfig.copy(carrier = "jazz", transport = "vp8channel")
+        assertSame(jazz, OlcRtcConfig.migrate(jazz))
+        val wb = validConfig.copy(carrier = "wbstream", transport = "videochannel")
+        assertSame(wb, OlcRtcConfig.migrate(wb))
+    }
+
+    @Test
+    fun `enginechannel is telemost only`() {
+        assertNotNull(OlcRtcConfig.validate(validConfig.copy(carrier = "jazz", transport = "enginechannel")))
+        assertNotNull(OlcRtcConfig.validate(validConfig.copy(carrier = "wbstream", transport = "enginechannel")))
     }
 
     @Test
@@ -135,7 +167,7 @@ class OlcRtcConfigTest {
         assertNotNull(error)
         assertTrue(error!!.contains("datachannel"))
         assertTrue(error.contains("telemost"))
-        assertTrue(error.contains("vp8channel") || error.contains("videochannel"))
+        assertTrue(error.contains("enginechannel"))
     }
 
     // Upstream defaults
